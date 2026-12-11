@@ -145,7 +145,7 @@ export default function ResultsDisplay({
       </div>
 
       {/* Scrollable Data Grid */}
-      <div className="flex-1 overflow-auto min-h-0">
+      <div className="overflow-auto max-h-[65vh] min-h-[340px]">
         {results && results.length > 0 ? (
           <Table>
             <TableHeader className="sticky top-0 z-10 bg-muted/95 backdrop-blur-sm">

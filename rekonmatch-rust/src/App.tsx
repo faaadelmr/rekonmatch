@@ -27,7 +27,6 @@ import {
   Link2,
   PanelLeftClose,
   PanelLeftOpen,
-  SlidersHorizontal,
   Database,
 } from 'lucide-react';
 import { ThemeSwitcher } from '@/components/ThemeSwitcher';
@@ -145,7 +144,6 @@ export default function App() {
   const [isInfoDialogOpen, setIsInfoDialogOpen] = useState(false);
   const [isResetConfirmOpen, setIsResetConfirmOpen] = useState(false);
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
-  const [railSection, setRailSection] = useState<'query' | 'sources'>('query');
 
   const handlePrimaryDisplayColumnToggle = (column: string, checked: boolean) => {
     handleDisplayColumnToggle(column, checked);
@@ -389,128 +387,98 @@ export default function App() {
 
       {/* Split-Pane Desktop Body */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
-        {/* Left Control Rail */}
+        {/* Left Sidebar: Sumber Data */}
         {isSidebarOpen && (
-          <aside className="w-full sm:w-[360px] lg:w-[390px] xl:w-[420px] shrink-0 border-r bg-card/50 flex flex-col min-h-0">
-            {/* Rail Section Switcher */}
-            <div className="p-2.5 border-b bg-card shrink-0">
-              <div className="grid grid-cols-2 gap-1 bg-muted p-1 rounded-lg">
-                <button
-                  type="button"
-                  onClick={() => setRailSection('query')}
-                  className={cn(
-                    'flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md text-xs font-medium transition-colors',
-                    railSection === 'query'
-                      ? 'bg-card text-foreground shadow-sm'
-                      : 'text-muted-foreground hover:text-foreground'
-                  )}
-                >
-                  <SlidersHorizontal className="w-3.5 h-3.5" />
-                  <span>Filter & Kolom</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setRailSection('sources')}
-                  className={cn(
-                    'flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md text-xs font-medium transition-colors',
-                    railSection === 'sources'
-                      ? 'bg-card text-foreground shadow-sm'
-                      : 'text-muted-foreground hover:text-foreground'
-                  )}
-                >
-                  <Database className="w-3.5 h-3.5" />
-                  <span>Sumber Data</span>
-                </button>
-              </div>
+          <aside className="w-full sm:w-[320px] xl:w-[350px] shrink-0 border-r bg-card/50 flex flex-col min-h-0">
+            <div className="px-3.5 py-2.5 border-b bg-card shrink-0 flex items-center gap-2">
+              <Database className="w-4 h-4 text-primary" />
+              <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                Sumber Data
+              </span>
             </div>
 
-            {/* Scrollable Rail Content */}
-            <div className="flex-1 overflow-y-auto p-3 space-y-3">
-              <div className={railSection === 'query' ? 'block' : 'hidden'}>
-                <QueryBuilder
-                  activeTab={activeTab}
-                  setActiveTab={setActiveTab}
-                  primaryDataHeaders={primaryDataHeaders}
-                  secondaryDataHeaders={secondaryDataHeaders}
-                  searchColumns={searchColumns}
-                  secondarySearchColumns={secondarySearchColumns}
-                  displayColumns={primaryDisplayColumns}
-                  secondaryDisplayColumns={secondaryDisplayColumns}
-                  columnTypes={columnTypes}
-                  columnColors={columnColors}
-                  primaryDisplayTemplates={primaryDisplayTemplates}
-                  secondaryDisplayTemplates={secondaryDisplayTemplates}
-                  newPrimaryTemplateName={newPrimaryTemplateName}
-                  newSecondaryTemplateName={newSecondaryTemplateName}
-                  searchCriteria={searchCriteria}
-                  secondarySearchCriteria={secondarySearchCriteria}
-                  isProcessing={isProcessing}
-                  currentTheme={currentTheme}
-                  includeEmptyRowsInResults={includeEmptyRowsInResults}
-                  handleIncludeEmptyRowsToggle={handleIncludeEmptyRowsToggle}
-                  handleSearchColumnToggle={handleSearchColumnToggle}
-                  handleSecondarySearchColumnToggle={handleSecondarySearchColumnToggle}
-                  handleSelectAllDisplayColumns={handleSelectAllDisplayColumns}
-                  handleSelectAllSecondaryDisplayColumns={handleSelectAllSecondaryDisplayColumns}
-                  handleDisplayColumnToggle={handleDisplayColumnToggle}
-                  handleSecondaryDisplayColumnToggle={handleSecondaryDisplayColumnToggle}
-                  moveDisplayColumn={moveDisplayColumn}
-                  moveSecondaryDisplayColumn={moveSecondaryDisplayColumn}
-                  handleColumnTypeChange={handleColumnTypeChange}
-                  handleColumnColorChange={handleColumnColorChange}
-                  setNewPrimaryTemplateName={setNewPrimaryTemplateName}
-                  setNewSecondaryTemplateName={setNewSecondaryTemplateName}
-                  handleSaveTemplate={handleSaveTemplate}
-                  handleLoadTemplate={handleLoadTemplate}
-                  handleDeleteTemplate={handleDeleteTemplate}
-                  handleSearchCriteriaChange={handleSearchCriteriaChange}
-                  handleSearchOperatorChange={handleSearchOperatorChange}
-                  handleClearSearchCriteria={handleClearSearchCriteria}
-                />
-              </div>
-
-              <div className={railSection === 'sources' ? 'block' : 'hidden'}>
-                <DataSourceManager
-                  primaryDataHeaders={primaryDataHeaders}
-                  primaryFileName={primaryFileName}
-                  primaryFileList={primaryFileList}
-                  secondaryDataHeaders={secondaryDataHeaders}
-                  secondaryFileName={secondaryFileName}
-                  secondaryFileList={secondaryFileList}
-                  primaryRowCount={primaryRowCount}
-                  secondaryRowCount={secondaryRowCount}
-                  primaryAppendIdColumn={primaryAppendIdColumn}
-                  setPrimaryAppendIdColumn={setPrimaryAppendIdColumn}
-                  secondaryAppendIdColumn={secondaryAppendIdColumn}
-                  setSecondaryAppendIdColumn={setSecondaryAppendIdColumn}
-                  isLoadingFile={isLoadingFile}
-                  uploadProgress={uploadProgress}
-                  backupProgress={backupProgress}
-                  swapProgress={swapProgress}
-                  primaryFileInputRef={primaryFileInputRef}
-                  secondaryFileInputRef={secondaryFileInputRef}
-                  handleFileChange={handleFileChange}
-                  handleUploadClick={handleUploadClick}
-                  handleSwapFiles={handleSwapFiles}
-                  isLinkingEnabled={isLinkingEnabled}
-                  primaryLinkColumn={primaryLinkColumn}
-                  setPrimaryLinkColumn={setPrimaryLinkColumn}
-                  secondaryLinkColumn={secondaryLinkColumn}
-                  setSecondaryLinkColumn={setSecondaryLinkColumn}
-                  currentTheme={currentTheme}
-                  openConvertDialog={() => setIsConvertDialogOpen(true)}
-                  handleConvertAllScientific={handleConvertAllScientific}
-                  handleExportBackup={handleExportBackup}
-                  handleImportBackup={handleImportBackup}
-                  storageEstimate={storageEstimate}
-                />
-              </div>
+            <div className="flex-1 overflow-y-auto p-3">
+              <DataSourceManager
+                primaryDataHeaders={primaryDataHeaders}
+                primaryFileName={primaryFileName}
+                primaryFileList={primaryFileList}
+                secondaryDataHeaders={secondaryDataHeaders}
+                secondaryFileName={secondaryFileName}
+                secondaryFileList={secondaryFileList}
+                primaryRowCount={primaryRowCount}
+                secondaryRowCount={secondaryRowCount}
+                primaryAppendIdColumn={primaryAppendIdColumn}
+                setPrimaryAppendIdColumn={setPrimaryAppendIdColumn}
+                secondaryAppendIdColumn={secondaryAppendIdColumn}
+                setSecondaryAppendIdColumn={setSecondaryAppendIdColumn}
+                isLoadingFile={isLoadingFile}
+                uploadProgress={uploadProgress}
+                backupProgress={backupProgress}
+                swapProgress={swapProgress}
+                primaryFileInputRef={primaryFileInputRef}
+                secondaryFileInputRef={secondaryFileInputRef}
+                handleFileChange={handleFileChange}
+                handleUploadClick={handleUploadClick}
+                handleSwapFiles={handleSwapFiles}
+                isLinkingEnabled={isLinkingEnabled}
+                primaryLinkColumn={primaryLinkColumn}
+                setPrimaryLinkColumn={setPrimaryLinkColumn}
+                secondaryLinkColumn={secondaryLinkColumn}
+                setSecondaryLinkColumn={setSecondaryLinkColumn}
+                currentTheme={currentTheme}
+                openConvertDialog={() => setIsConvertDialogOpen(true)}
+                handleConvertAllScientific={handleConvertAllScientific}
+                handleExportBackup={handleExportBackup}
+                handleImportBackup={handleImportBackup}
+                storageEstimate={storageEstimate}
+              />
             </div>
           </aside>
         )}
 
-        {/* Main Right Results Canvas */}
-        <main className="flex-1 min-w-0 flex flex-col min-h-0 p-3 sm:p-4 overflow-hidden">
+        {/* Main Right Canvas: Filter & Kolom di atas Hasil Utama */}
+        <main className="flex-1 min-w-0 overflow-y-auto p-4 sm:p-5 space-y-4">
+          <QueryBuilder
+            activeTab={activeTab}
+            setActiveTab={setActiveTab}
+            primaryDataHeaders={primaryDataHeaders}
+            secondaryDataHeaders={secondaryDataHeaders}
+            searchColumns={searchColumns}
+            secondarySearchColumns={secondarySearchColumns}
+            displayColumns={primaryDisplayColumns}
+            secondaryDisplayColumns={secondaryDisplayColumns}
+            columnTypes={columnTypes}
+            columnColors={columnColors}
+            primaryDisplayTemplates={primaryDisplayTemplates}
+            secondaryDisplayTemplates={secondaryDisplayTemplates}
+            newPrimaryTemplateName={newPrimaryTemplateName}
+            newSecondaryTemplateName={newSecondaryTemplateName}
+            searchCriteria={searchCriteria}
+            secondarySearchCriteria={secondarySearchCriteria}
+            isProcessing={isProcessing}
+            currentTheme={currentTheme}
+            includeEmptyRowsInResults={includeEmptyRowsInResults}
+            handleIncludeEmptyRowsToggle={handleIncludeEmptyRowsToggle}
+            handleSearchColumnToggle={handleSearchColumnToggle}
+            handleSecondarySearchColumnToggle={handleSecondarySearchColumnToggle}
+            handleSelectAllDisplayColumns={handleSelectAllDisplayColumns}
+            handleSelectAllSecondaryDisplayColumns={handleSelectAllSecondaryDisplayColumns}
+            handleDisplayColumnToggle={handleDisplayColumnToggle}
+            handleSecondaryDisplayColumnToggle={handleSecondaryDisplayColumnToggle}
+            moveDisplayColumn={moveDisplayColumn}
+            moveSecondaryDisplayColumn={moveSecondaryDisplayColumn}
+            handleColumnTypeChange={handleColumnTypeChange}
+            handleColumnColorChange={handleColumnColorChange}
+            setNewPrimaryTemplateName={setNewPrimaryTemplateName}
+            setNewSecondaryTemplateName={setNewSecondaryTemplateName}
+            handleSaveTemplate={handleSaveTemplate}
+            handleLoadTemplate={handleLoadTemplate}
+            handleDeleteTemplate={handleDeleteTemplate}
+            handleSearchCriteriaChange={handleSearchCriteriaChange}
+            handleSearchOperatorChange={handleSearchOperatorChange}
+            handleClearSearchCriteria={handleClearSearchCriteria}
+          />
+
           <ResultsDisplay
             activeTab={activeTab}
             setActiveTab={setActiveTab}

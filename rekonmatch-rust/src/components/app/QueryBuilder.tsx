@@ -193,7 +193,7 @@ export default function QueryBuilder({
             Klik satu atau lebih nama kolom di atas untuk mulai memfilter data.
           </div>
         ) : (
-          <div className="space-y-3 pt-1">
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 pt-1">
             {selectedSearchList.map((col) => {
               const crit = activeCriteria[col] || { value: '', operator: 'equals' as SearchOperator };
               const lineCount = crit.value
@@ -254,7 +254,7 @@ export default function QueryBuilder({
       </section>
 
       {/* Display Columns & Templates Accordion */}
-      <Accordion type="multiple" className="space-y-2">
+      <Accordion type="multiple" className="grid grid-cols-1 lg:grid-cols-2 gap-3 items-start">
         <AccordionItem value="columns" className="rounded-xl border bg-card px-3.5">
           <AccordionTrigger className="py-3 text-xs font-semibold uppercase tracking-wider text-muted-foreground hover:no-underline">
             <span className="flex items-center gap-1.5">
