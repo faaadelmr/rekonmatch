@@ -1,0 +1,381 @@
+use crate::error::AppError;
+use crate::models::{BackupDataset, BackupPayload, DatasetMeta, DatasetSide, DisplayTemplate, Row};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+pub struct Database {
+    conn: Mutex<Connection>,
+    path: PathBuf,
+}
+
+impl Database {
+    pub fn open(path: PathBuf) -> Result<Self, AppError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(&path)?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA temp_store = MEMORY;
+
+            CREATE TABLE IF NOT EXISTS datasets (
+                side TEXT PRIMARY KEY,
+                file_name TEXT,
+                file_list_json TEXT NOT NULL,
+                headers_json TEXT NOT NULL,
+                row_count INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS dataset_rows (
+                side TEXT NOT NULL,
+                row_idx INTEGER NOT NULL,
+                row_json TEXT NOT NULL,
+                PRIMARY KEY (side, row_idx)
+            );
+
+            CREATE TABLE IF NOT EXISTS templates (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                side TEXT NOT NULL,
+                name TEXT NOT NULL,
+                columns_json TEXT NOT NULL,
+                column_types_json TEXT NOT NULL,
+                column_colors_json TEXT NOT NULL,
+                UNIQUE(side, name)
+            );
+
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL
+            );
+            ",
+        )?;
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+            path,
+        })
+    }
+
+    pub fn db_size_bytes(&self) -> u64 {
+        std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0)
+    }
+
+    pub fn save_dataset(
+        &self,
+        side: DatasetSide,
+        meta: &DatasetMeta,
+        rows: &[Row],
+    ) -> Result<(), AppError> {
+        let mut conn = self.conn.lock().map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
+        let tx = conn.transaction()?;
+        let side_str = side.as_str();
+
+        tx.execute("DELETE FROM dataset_rows WHERE side = ?1", params![side_str])?;
+        tx.execute("DELETE FROM datasets WHERE side = ?1", params![side_str])?;
+
+        tx.execute(
+            "INSERT INTO datasets (side, file_name, file_list_json, headers_json, row_count)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                side_str,
+                meta.file_name,
+                serde_json::to_string(&meta.file_list)?,
+                serde_json::to_string(&meta.headers)?,
+                rows.len() as i64,
+            ],
+        )?;
+
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO dataset_rows (side, row_idx, row_json) VALUES (?1, ?2, ?3)",
+            )?;
+            for (idx, row) in rows.iter().enumerate() {
+                let row_json = serde_json::to_string(row)?;
+                stmt.execute(params![side_str, idx as i64, row_json])?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_dataset_meta(&self, side: DatasetSide) -> Result<DatasetMeta, AppError> {
+        let conn = self.conn.lock().map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
+        let row = conn
+            .query_row(
+                "SELECT file_name, file_list_json, headers_json, row_count FROM datasets WHERE side = ?1",
+                params![side.as_str()],
+                |r| {
+                    let file_name: Option<String> = r.get(0)?;
+                    let file_list_json: String = r.get(1)?;
+                    let headers_json: String = r.get(2)?;
+                    let row_count: i64 = r.get(3)?;
+                    Ok((file_name, file_list_json, headers_json, row_count))
+                },
+            )
+            .optional()?;
+
+        match row {
+            Some((file_name, file_list_json, headers_json, row_count)) => Ok(DatasetMeta {
+                file_name,
+                file_list: serde_json::from_str(&file_list_json)?,
+                headers: serde_json::from_str(&headers_json)?,
+                row_count: row_count.max(0) as usize,
+            }),
+            None => Ok(DatasetMeta::default()),
+        }
+    }
+
+    pub fn load_dataset_rows(&self, side: DatasetSide) -> Result<Vec<Row>, AppError> {
+        let conn = self.conn.lock().map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
+        let mut stmt = conn.prepare(
+            "SELECT row_json FROM dataset_rows WHERE side = ?1 ORDER BY row_idx ASC",
+        )?;
+        let rows_iter = stmt.query_map(params![side.as_str()], |r| r.get::<_, String>(0))?;
+
+        let mut rows = Vec::new();
+        for item in rows_iter {
+            let json_str = item?;
+            let row: Row = serde_json::from_str(&json_str)?;
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+
+    pub fn clear_all_datasets(&self) -> Result<(), AppError> {
+        let mut conn = self.conn.lock().map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM dataset_rows", [])?;
+        tx.execute("DELETE FROM datasets", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn swap_datasets(&self) -> Result<(), AppError> {
+        let mut conn = self.conn.lock().map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE datasets SET side = CASE side WHEN 'primary' THEN '__swap_tmp' WHEN 'secondary' THEN 'primary' ELSE side END",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE datasets SET side = 'secondary' WHERE side = '__swap_tmp'",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE dataset_rows SET side = CASE side WHEN 'primary' THEN '__swap_tmp' WHEN 'secondary' THEN 'primary' ELSE side END",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE dataset_rows SET side = 'secondary' WHERE side = '__swap_tmp'",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn save_template(&self, side: DatasetSide, tpl: &DisplayTemplate) -> Result<(), AppError> {
+        let conn = self.conn.lock().map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
+        conn.execute(
+            "INSERT INTO templates (side, name, columns_json, column_types_json, column_colors_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(side, name) DO UPDATE SET
+               columns_json = excluded.columns_json,
+               column_types_json = excluded.column_types_json,
+               column_colors_json = excluded.column_colors_json",
+            params![
+                side.as_str(),
+                tpl.name,
+                serde_json::to_string(&tpl.columns)?,
+                serde_json::to_string(&tpl.column_types)?,
+                serde_json::to_string(&tpl.column_colors)?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_templates(&self, side: DatasetSide) -> Result<Vec<DisplayTemplate>, AppError> {
+        let conn = self.conn.lock().map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
+        let mut stmt = conn.prepare(
+            "SELECT name, columns_json, column_types_json, column_colors_json
+             FROM templates WHERE side = ?1 ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map(params![side.as_str()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+
+        let mut list = Vec::new();
+        for item in rows {
+            let (name, cols, types, colors) = item?;
+            list.push(DisplayTemplate {
+                name,
+                columns: serde_json::from_str(&cols)?,
+                column_types: serde_json::from_str(&types)?,
+                column_colors: serde_json::from_str(&colors)?,
+            });
+        }
+        Ok(list)
+    }
+
+    pub fn delete_template(&self, side: DatasetSide, name: &str) -> Result<(), AppError> {
+        let conn = self.conn.lock().map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
+        conn.execute(
+            "DELETE FROM templates WHERE side = ?1 AND name = ?2",
+            params![side.as_str(), name],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_settings(&self, settings: &HashMap<String, Value>) -> Result<(), AppError> {
+        let mut conn = self.conn.lock().map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
+        let tx = conn.transaction()?;
+        for (k, v) in settings {
+            tx.execute(
+                "INSERT INTO app_settings (key, value_json) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                params![k, serde_json::to_string(v)?],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_settings(&self) -> Result<HashMap<String, Value>, AppError> {
+        let conn = self.conn.lock().map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
+        let mut stmt = conn.prepare("SELECT key, value_json FROM app_settings")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut map = HashMap::new();
+        for item in rows {
+            let (k, v_str) = item?;
+            map.insert(k, serde_json::from_str(&v_str)?);
+        }
+        Ok(map)
+    }
+
+    pub fn clear_settings(&self) -> Result<(), AppError> {
+        let conn = self.conn.lock().map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
+        conn.execute("DELETE FROM app_settings", [])?;
+        Ok(())
+    }
+
+    pub fn export_backup_to_path(&self, path: &Path) -> Result<(), AppError> {
+        let primary_meta = self.load_dataset_meta(DatasetSide::Primary)?;
+        let secondary_meta = self.load_dataset_meta(DatasetSide::Secondary)?;
+
+        let primary = if primary_meta.row_count > 0 {
+            Some(BackupDataset {
+                meta: primary_meta,
+                rows: self.load_dataset_rows(DatasetSide::Primary)?,
+            })
+        } else {
+            None
+        };
+
+        let secondary = if secondary_meta.row_count > 0 {
+            Some(BackupDataset {
+                meta: secondary_meta,
+                rows: self.load_dataset_rows(DatasetSide::Secondary)?,
+            })
+        } else {
+            None
+        };
+
+        let payload = BackupPayload {
+            version: 1,
+            exported_at: chrono::Utc::now().to_rfc3339(),
+            primary,
+            secondary,
+            primary_templates: self.list_templates(DatasetSide::Primary)?,
+            secondary_templates: self.list_templates(DatasetSide::Secondary)?,
+            settings: self.load_settings()?,
+        };
+
+        let file = std::fs::File::create(path)?;
+        serde_json::to_writer(file, &payload)?;
+        Ok(())
+    }
+
+    pub fn import_backup_from_path(&self, path: &Path) -> Result<BackupPayload, AppError> {
+        let file = std::fs::File::open(path)?;
+        let payload: BackupPayload = serde_json::from_reader(file)?;
+
+        self.clear_all_datasets()?;
+        self.clear_settings()?;
+
+        if let Some(ref p) = payload.primary {
+            self.save_dataset(DatasetSide::Primary, &p.meta, &p.rows)?;
+        }
+        if let Some(ref s) = payload.secondary {
+            self.save_dataset(DatasetSide::Secondary, &s.meta, &s.rows)?;
+        }
+        for tpl in &payload.primary_templates {
+            self.save_template(DatasetSide::Primary, tpl)?;
+        }
+        for tpl in &payload.secondary_templates {
+            self.save_template(DatasetSide::Secondary, tpl)?;
+        }
+        self.save_settings(&payload.settings)?;
+
+        Ok(payload)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_sqlite_dataset_and_templates_roundtrip() {
+        let tmp_dir = std::env::temp_dir().join(format!("rekonmatch_test_{}", std::process::id()));
+        let db_path = tmp_dir.join("test.db");
+        let db = Database::open(db_path).expect("open db");
+
+        let meta = DatasetMeta {
+            file_name: Some("test.xlsx".into()),
+            file_list: vec!["test.xlsx".into()],
+            headers: vec!["ID".into(), "Amount".into()],
+            row_count: 2,
+        };
+        let mut r1 = Row::new();
+        r1.insert("ID".into(), json!("A001"));
+        r1.insert("Amount".into(), json!(15000));
+        let mut r2 = Row::new();
+        r2.insert("ID".into(), json!("A002"));
+        r2.insert("Amount".into(), json!(25000));
+
+        db.save_dataset(DatasetSide::Primary, &meta, &[r1, r2])
+            .expect("save dataset");
+
+        let loaded_meta = db.load_dataset_meta(DatasetSide::Primary).expect("load meta");
+        assert_eq!(loaded_meta.row_count, 2);
+        assert_eq!(loaded_meta.headers, vec!["ID", "Amount"]);
+
+        let loaded_rows = db.load_dataset_rows(DatasetSide::Primary).expect("load rows");
+        assert_eq!(loaded_rows.len(), 2);
+        assert_eq!(loaded_rows[0].get("ID"), Some(&json!("A001")));
+
+        let tpl = DisplayTemplate {
+            name: "Default".into(),
+            columns: vec!["ID".into()],
+            column_types: HashMap::new(),
+            column_colors: HashMap::new(),
+        };
+        db.save_template(DatasetSide::Primary, &tpl).expect("save tpl");
+        let tpls = db.list_templates(DatasetSide::Primary).expect("list tpls");
+        assert_eq!(tpls.len(), 1);
+        assert_eq!(tpls[0].name, "Default");
+
+        let _ = std::fs::remove_dir_all(tmp_dir);
+    }
+}
