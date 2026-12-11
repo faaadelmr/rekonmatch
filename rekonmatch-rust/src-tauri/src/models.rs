@@ -3,6 +3,7 @@ use serde_json::{Map, Value};
 use std::collections::HashMap;
 
 pub type Row = Map<String, Value>;
+pub type CompactRow = Vec<Value>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

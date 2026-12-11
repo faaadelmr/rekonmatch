@@ -16,15 +16,19 @@ import {
 } from '@/components/ui/alert-dialog';
 import {
   Loader2,
-  Sparkles,
   HeartHandshake,
   Upload,
   UploadCloud,
   AlertTriangle,
   Table as TableIcon,
-  X,
+  RotateCcw,
   Info,
   HardDrive,
+  Link2,
+  PanelLeftClose,
+  PanelLeftOpen,
+  SlidersHorizontal,
+  Database,
 } from 'lucide-react';
 import { ThemeSwitcher } from '@/components/ThemeSwitcher';
 import { Toaster } from '@/components/ui/toaster';
@@ -36,6 +40,7 @@ import PrimaryDataDialog from '@/components/app/PrimaryDataDialog';
 import ScientificNotationConverterDialog from '@/components/app/ScientificNotationConverterDialog';
 import AppInfoDialog from '@/components/app/AppInfoDialog';
 import UploadValidationDialog from '@/components/app/UploadValidationDialog';
+import { cn } from '@/lib/utils';
 
 export default function App() {
   const {
@@ -139,6 +144,8 @@ export default function App() {
 
   const [isInfoDialogOpen, setIsInfoDialogOpen] = useState(false);
   const [isResetConfirmOpen, setIsResetConfirmOpen] = useState(false);
+  const [isSidebarOpen, setIsSidebarOpen] = useState(true);
+  const [railSection, setRailSection] = useState<'query' | 'sources'>('query');
 
   const handlePrimaryDisplayColumnToggle = (column: string, checked: boolean) => {
     handleDisplayColumnToggle(column, checked);
@@ -150,19 +157,19 @@ export default function App() {
 
   if (isRestoringStorage) {
     return (
-      <main className="flex min-h-screen flex-col items-center justify-center p-8 bg-gradient-to-br from-background to-slate-50 dark:from-slate-900 dark:to-slate-950">
-        <Card className="w-full max-w-md text-center shadow-2xl border-0 bg-card/80 dark:bg-card/50 backdrop-blur-lg">
+      <main className="flex min-h-screen flex-col items-center justify-center p-6 bg-background">
+        <Card className="w-full max-w-md text-center border bg-card shadow-sm rounded-xl">
           <CardHeader className="pb-4">
-            <div className="mx-auto bg-primary/10 text-primary p-4 rounded-full w-fit mb-3">
-              <Loader2 className="w-9 h-9 animate-spin text-primary" />
+            <div className="mx-auto bg-primary/10 text-primary p-3.5 rounded-xl w-fit mb-3">
+              <Loader2 className="w-7 h-7 animate-spin text-primary" />
             </div>
-            <CardTitle className="text-2xl font-bold">Memuat RekonMatch</CardTitle>
-            <CardDescription className="text-sm text-foreground/80 font-medium pt-1 min-h-[24px]">
+            <CardTitle className="text-xl font-semibold">Memuat RekonMatch</CardTitle>
+            <CardDescription className="text-sm text-muted-foreground pt-1 min-h-[20px]">
               {restoreStatus}
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3 pb-6">
-            <div className="h-1.5 w-full bg-secondary overflow-hidden rounded-full">
+            <div className="h-1.5 w-full bg-muted overflow-hidden rounded-full">
               <div className="h-full bg-primary animate-pulse w-full rounded-full" />
             </div>
             <div className="flex items-center justify-center gap-1.5 text-xs text-muted-foreground pt-1">
@@ -178,210 +185,332 @@ export default function App() {
 
   if (appState === 'initial') {
     return (
-      <main className="flex min-h-screen flex-col items-center justify-center p-8 bg-gradient-to-br from-background to-slate-50 dark:from-slate-900 dark:to-slate-950">
-        <div className="absolute top-6 right-6 flex items-center gap-2">
-          <Button variant="ghost" size="icon" onClick={() => setIsInfoDialogOpen(true)} aria-label="Tentang Aplikasi">
-            <Info className="h-5 w-5" />
-          </Button>
-          <ThemeSwitcher />
-        </div>
-        <Card className="w-full max-w-lg text-center shadow-2xl border-0 bg-card/80 dark:bg-card/50 backdrop-blur-lg">
-          <CardHeader className="pb-4">
-            <div className="mx-auto bg-primary/10 text-primary p-4 rounded-full w-fit mb-4">
-              <Sparkles className="w-10 h-10" />
+      <div className="min-h-screen flex flex-col bg-background">
+        <header className="h-14 border-b bg-card px-4 sm:px-6 flex items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            <div className="p-1.5 rounded-lg bg-primary/15 text-primary">
+              <TableIcon className="w-5 h-5" />
             </div>
-            <CardTitle className="text-4xl font-bold mt-2">RekonMatch</CardTitle>
-            <CardDescription className="text-lg text-muted-foreground pt-2">
-              Ribet pake rumus vlookup, match dan lainnya? unggah file Excel mu disini untuk pencarian yang lebih mudah.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="flex flex-col gap-4">
-            <Alert variant="destructive" className="text-left bg-amber-500/10 border-amber-500/30 text-amber-200">
-              <AlertTriangle className="h-4 w-4 !text-amber-500" />
-              <AlertTitle className="text-amber-400 font-semibold text-sm">Penting</AlertTitle>
-              <AlertDescription className="text-amber-400/80">
-                Pastikan header atau judul kolom data Anda berada pada{' '}
-                <strong className="font-semibold text-amber-300">baris pertama</strong> di file Excel.
-              </AlertDescription>
-            </Alert>
-            <input
-              type="file"
-              ref={primaryFileInputRef}
-              onChange={(e) => handleFileChange(e, 'primary')}
-              className="hidden"
-              multiple
-              accept=".xlsx, .xls, .xlsb, .ods, .csv"
-            />
-            {isLoadingFile === 'primary' && uploadProgress ? (
-              <div className="space-y-3 p-4 bg-muted/40 rounded-xl border border-border/60 text-left">
-                <div className="flex items-center justify-between text-sm">
-                  <span className="font-medium text-foreground flex items-center gap-2">
-                    <Loader2 className="w-4 h-4 animate-spin text-primary shrink-0" />
-                    <span>{uploadProgress.stage}</span>
-                  </span>
-                  <span className="font-mono font-bold text-primary">{uploadProgress.percent}%</span>
+            <span className="font-semibold text-base tracking-tight">RekonMatch</span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <Button variant="ghost" size="icon" onClick={() => setIsInfoDialogOpen(true)} aria-label="Tentang Aplikasi">
+              <Info className="h-4 w-4" />
+            </Button>
+            <ThemeSwitcher />
+          </div>
+        </header>
+
+        <main className="flex-1 flex items-center justify-center p-6">
+          <Card className="w-full max-w-lg border bg-card shadow-sm rounded-xl">
+            <CardHeader className="pb-4 space-y-2 text-left">
+              <CardTitle className="text-2xl font-semibold tracking-tight">
+                Mulai Rekonsiliasi Data
+              </CardTitle>
+              <CardDescription className="text-sm leading-relaxed text-muted-foreground">
+                Unggah satu atau beberapa berkas Excel/CSV untuk melakukan pencocokan, penyaringan, dan perbandingan data tanpa rumus VLOOKUP atau MATCH.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="flex flex-col gap-4">
+              <Alert className="text-left bg-amber-500/10 border-amber-500/30 text-amber-900 dark:text-amber-200">
+                <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+                <AlertTitle className="font-semibold text-sm text-amber-800 dark:text-amber-300">
+                  Format Header Kolom
+                </AlertTitle>
+                <AlertDescription className="text-xs text-amber-800/90 dark:text-amber-200/85">
+                  Pastikan judul kolom berada pada <strong className="font-semibold">baris pertama</strong> di setiap berkas spreadsheet Anda.
+                </AlertDescription>
+              </Alert>
+
+              <input
+                type="file"
+                ref={primaryFileInputRef}
+                onChange={(e) => handleFileChange(e, 'primary')}
+                className="hidden"
+                multiple
+                accept=".xlsx, .xls, .xlsb, .ods, .csv"
+              />
+
+              {isLoadingFile === 'primary' && uploadProgress ? (
+                <div className="space-y-3 p-4 bg-muted/50 rounded-lg border text-left">
+                  <div className="flex items-center justify-between text-sm">
+                    <span className="font-medium text-foreground flex items-center gap-2">
+                      <Loader2 className="w-4 h-4 animate-spin text-primary shrink-0" />
+                      <span>{uploadProgress.stage}</span>
+                    </span>
+                    <span className="font-mono text-xs font-semibold tabular-nums text-primary">
+                      {uploadProgress.percent}%
+                    </span>
+                  </div>
+                  <Progress value={uploadProgress.percent} className="h-2" />
+                  <div className="flex justify-between items-center text-xs text-muted-foreground">
+                    <span className="truncate pr-2">{uploadProgress.detail}</span>
+                    <span className="text-[11px] font-medium shrink-0">Proses Lokal</span>
+                  </div>
                 </div>
-                <Progress value={uploadProgress.percent} className="h-2.5" />
-                <div className="flex justify-between items-center text-xs text-muted-foreground">
-                  <span className="truncate pr-2">{uploadProgress.detail}</span>
-                  <span className="text-[10px] uppercase tracking-wider font-semibold text-muted-foreground/80 shrink-0">
-                    Proses Lokal
-                  </span>
+              ) : backupProgress ? (
+                <div className="space-y-3 p-4 bg-muted/50 rounded-lg border text-left">
+                  <div className="flex items-center justify-between text-sm">
+                    <span className="font-medium text-foreground flex items-center gap-2">
+                      <Loader2 className="w-4 h-4 animate-spin text-primary shrink-0" />
+                      <span>{backupProgress.stage}</span>
+                    </span>
+                    <span className="font-mono text-xs font-semibold tabular-nums text-primary">
+                      {backupProgress.percent}%
+                    </span>
+                  </div>
+                  <Progress value={backupProgress.percent} className="h-2" />
+                  <div className="flex justify-between items-center text-xs text-muted-foreground">
+                    <span className="truncate pr-2">{backupProgress.detail}</span>
+                    <span className="text-[11px] font-medium shrink-0">Pulihkan Cadangan</span>
+                  </div>
                 </div>
-              </div>
-            ) : backupProgress ? (
-              <div className="space-y-3 p-4 bg-muted/40 rounded-xl border border-primary/25 text-left">
-                <div className="flex items-center justify-between text-sm">
-                  <span className="font-medium text-foreground flex items-center gap-2">
-                    <Loader2 className="w-4 h-4 animate-spin text-primary shrink-0" />
-                    <span>{backupProgress.stage}</span>
-                  </span>
-                  <span className="font-mono font-bold text-primary">{backupProgress.percent}%</span>
+              ) : (
+                <div className="flex flex-col gap-2.5 pt-1">
+                  <Button
+                    size="lg"
+                    className="w-full h-12 text-sm font-semibold"
+                    onClick={() => handleUploadClick('primary')}
+                    disabled={!!isLoadingFile || !!backupProgress}
+                  >
+                    {currentTheme === 'pink' ? (
+                      <HeartHandshake className="mr-2 h-4 w-4" />
+                    ) : (
+                      <Upload className="mr-2 h-4 w-4" />
+                    )}
+                    Pilih File Excel Utama
+                  </Button>
+                  <Button
+                    variant="outline"
+                    className="w-full h-10 text-sm gap-2"
+                    onClick={() => handleImportBackup()}
+                    disabled={!!isLoadingFile || !!backupProgress}
+                  >
+                    <UploadCloud className="w-4 h-4 text-primary" />
+                    Pulihkan dari Berkas Cadangan (.rekon)
+                  </Button>
                 </div>
-                <Progress value={backupProgress.percent} className="h-2.5" />
-                <div className="flex justify-between items-center text-xs text-muted-foreground">
-                  <span className="truncate pr-2">{backupProgress.detail}</span>
-                  <span className="text-[10px] uppercase tracking-wider font-semibold text-primary/80 shrink-0">
-                    Pulihkan Cadangan
-                  </span>
-                </div>
-              </div>
-            ) : (
-              <div className="flex flex-col gap-2.5">
-                <Button
-                  size="lg"
-                  className="w-full text-lg py-7"
-                  onClick={() => handleUploadClick('primary')}
-                  disabled={!!isLoadingFile || !!backupProgress}
-                >
-                  {currentTheme === 'pink' ? <HeartHandshake className="mr-2 h-6 w-6" /> : <Upload className="mr-2 h-6 w-6" />}
-                  Pilih File Excel Utama
-                </Button>
-                <Button
-                  variant="outline"
-                  className="w-full gap-2"
-                  onClick={() => handleImportBackup()}
-                  disabled={!!isLoadingFile || !!backupProgress}
-                >
-                  <UploadCloud className="w-4 h-4 text-primary" />
-                  Pulihkan dari Berkas Cadangan (.rekon)
-                </Button>
-              </div>
-            )}
-          </CardContent>
-          <CardFooter>
-            <p className="text-xs text-muted-foreground w-full">
-              Mendukung .xlsx, .xls, .xlsb, .csv, serta pemulihan cadangan .rekon. Semua proses berjalan secara lokal di perangkat Anda.
-            </p>
-          </CardFooter>
-        </Card>
+              )}
+            </CardContent>
+            <CardFooter className="border-t pt-4">
+              <p className="text-xs text-muted-foreground w-full">
+                Mendukung .xlsx, .xls, .xlsb, .csv, serta pemulihan cadangan .rekon. Semua proses berjalan secara lokal di perangkat Anda.
+              </p>
+            </CardFooter>
+          </Card>
+        </main>
+
         <AppInfoDialog isOpen={isInfoDialogOpen} onOpenChange={setIsInfoDialogOpen} />
         <Toaster />
-      </main>
+      </div>
     );
   }
 
   return (
-    <main className="min-h-screen p-4 sm:p-6 lg:p-8">
-      <header className="flex items-center justify-between mb-6">
-        <div className="flex items-center gap-3">
-          <TableIcon className="w-8 h-8 text-primary" />
-          <h1 className="text-3xl font-bold">RekonMatch</h1>
+    <div className="h-screen overflow-hidden flex flex-col bg-background">
+      {/* Desktop Top Bar */}
+      <header className="h-14 shrink-0 border-b bg-card px-3 sm:px-4 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-8 w-8 shrink-0"
+            onClick={() => setIsSidebarOpen((prev) => !prev)}
+            aria-label="Tampilkan atau sembunyikan panel kontrol"
+          >
+            {isSidebarOpen ? <PanelLeftClose className="h-4 w-4" /> : <PanelLeftOpen className="h-4 w-4" />}
+          </Button>
+          <div className="flex items-center gap-2 shrink-0">
+            <div className="p-1.5 rounded-lg bg-primary/15 text-primary">
+              <TableIcon className="w-4 h-4" />
+            </div>
+            <h1 className="text-sm font-semibold tracking-tight hidden sm:block">RekonMatch</h1>
+          </div>
+
+          {/* Segmented Dataset Switcher */}
+          <div className="flex items-center bg-muted p-0.5 rounded-lg ml-1 sm:ml-3 border">
+            <button
+              type="button"
+              onClick={() => setActiveTab('primary')}
+              className={cn(
+                'px-2.5 py-1 rounded-md text-xs font-medium transition-colors flex items-center gap-1.5 tabular-nums',
+                activeTab === 'primary'
+                  ? 'bg-card text-foreground shadow-sm'
+                  : 'text-muted-foreground hover:text-foreground'
+              )}
+            >
+              <span>Utama</span>
+              <span className="text-[11px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground">
+                {primaryRowCount.toLocaleString()}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('secondary')}
+              disabled={secondaryDataHeaders.length === 0}
+              className={cn(
+                'px-2.5 py-1 rounded-md text-xs font-medium transition-colors flex items-center gap-1.5 tabular-nums disabled:opacity-45 disabled:cursor-not-allowed',
+                activeTab === 'secondary'
+                  ? 'bg-card text-foreground shadow-sm'
+                  : 'text-muted-foreground hover:text-foreground'
+              )}
+            >
+              <span>Sekunder</span>
+              <span className="text-[11px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground">
+                {secondaryRowCount.toLocaleString()}
+              </span>
+            </button>
+          </div>
+
+          {isLinkingEnabled && primaryLinkColumn && secondaryLinkColumn && (
+            <span className="hidden lg:inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-primary/15 text-primary text-xs font-medium shrink-0">
+              <Link2 className="w-3 h-3" />
+              {primaryLinkColumn} ↔ {secondaryLinkColumn}
+            </span>
+          )}
         </div>
-        <div className="flex items-center gap-2">
-          <Button variant="ghost" size="icon" onClick={() => setIsInfoDialogOpen(true)} aria-label="Tentang Aplikasi">
-            <Info className="h-5 w-5" />
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => setIsInfoDialogOpen(true)} aria-label="Tentang Aplikasi">
+            <Info className="h-4 w-4" />
           </Button>
           <ThemeSwitcher />
-          <Button variant="outline" onClick={() => setIsResetConfirmOpen(true)}>
-            <X className="w-4 h-4 mr-2" />
-            Mulai Ulang
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-8 ml-1 gap-1.5 text-xs"
+            onClick={() => setIsResetConfirmOpen(true)}
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Mulai Ulang</span>
           </Button>
         </div>
       </header>
 
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <div className="lg:col-span-3">
-          <DataSourceManager
-            primaryDataHeaders={primaryDataHeaders}
-            primaryFileName={primaryFileName}
-            primaryFileList={primaryFileList}
-            secondaryDataHeaders={secondaryDataHeaders}
-            secondaryFileName={secondaryFileName}
-            secondaryFileList={secondaryFileList}
-            primaryRowCount={primaryRowCount}
-            secondaryRowCount={secondaryRowCount}
-            primaryAppendIdColumn={primaryAppendIdColumn}
-            setPrimaryAppendIdColumn={setPrimaryAppendIdColumn}
-            secondaryAppendIdColumn={secondaryAppendIdColumn}
-            setSecondaryAppendIdColumn={setSecondaryAppendIdColumn}
-            isLoadingFile={isLoadingFile}
-            uploadProgress={uploadProgress}
-            backupProgress={backupProgress}
-            swapProgress={swapProgress}
-            primaryFileInputRef={primaryFileInputRef}
-            secondaryFileInputRef={secondaryFileInputRef}
-            handleFileChange={handleFileChange}
-            handleUploadClick={handleUploadClick}
-            handleSwapFiles={handleSwapFiles}
-            isLinkingEnabled={isLinkingEnabled}
-            primaryLinkColumn={primaryLinkColumn}
-            setPrimaryLinkColumn={setPrimaryLinkColumn}
-            secondaryLinkColumn={secondaryLinkColumn}
-            setSecondaryLinkColumn={setSecondaryLinkColumn}
-            currentTheme={currentTheme}
-            openConvertDialog={() => setIsConvertDialogOpen(true)}
-            handleConvertAllScientific={handleConvertAllScientific}
-            handleExportBackup={handleExportBackup}
-            handleImportBackup={handleImportBackup}
-            storageEstimate={storageEstimate}
-          />
-        </div>
+      {/* Split-Pane Desktop Body */}
+      <div className="flex-1 flex min-h-0 overflow-hidden">
+        {/* Left Control Rail */}
+        {isSidebarOpen && (
+          <aside className="w-full sm:w-[360px] lg:w-[390px] xl:w-[420px] shrink-0 border-r bg-card/50 flex flex-col min-h-0">
+            {/* Rail Section Switcher */}
+            <div className="p-2.5 border-b bg-card shrink-0">
+              <div className="grid grid-cols-2 gap-1 bg-muted p-1 rounded-lg">
+                <button
+                  type="button"
+                  onClick={() => setRailSection('query')}
+                  className={cn(
+                    'flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md text-xs font-medium transition-colors',
+                    railSection === 'query'
+                      ? 'bg-card text-foreground shadow-sm'
+                      : 'text-muted-foreground hover:text-foreground'
+                  )}
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  <span>Filter & Kolom</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRailSection('sources')}
+                  className={cn(
+                    'flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md text-xs font-medium transition-colors',
+                    railSection === 'sources'
+                      ? 'bg-card text-foreground shadow-sm'
+                      : 'text-muted-foreground hover:text-foreground'
+                  )}
+                >
+                  <Database className="w-3.5 h-3.5" />
+                  <span>Sumber Data</span>
+                </button>
+              </div>
+            </div>
 
-        <div className="lg:col-span-3">
-          <QueryBuilder
-            activeTab={activeTab}
-            setActiveTab={setActiveTab}
-            primaryDataHeaders={primaryDataHeaders}
-            secondaryDataHeaders={secondaryDataHeaders}
-            searchColumns={searchColumns}
-            secondarySearchColumns={secondarySearchColumns}
-            displayColumns={primaryDisplayColumns}
-            secondaryDisplayColumns={secondaryDisplayColumns}
-            columnTypes={columnTypes}
-            columnColors={columnColors}
-            primaryDisplayTemplates={primaryDisplayTemplates}
-            secondaryDisplayTemplates={secondaryDisplayTemplates}
-            newPrimaryTemplateName={newPrimaryTemplateName}
-            newSecondaryTemplateName={newSecondaryTemplateName}
-            searchCriteria={searchCriteria}
-            secondarySearchCriteria={secondarySearchCriteria}
-            isProcessing={isProcessing}
-            currentTheme={currentTheme}
-            includeEmptyRowsInResults={includeEmptyRowsInResults}
-            handleIncludeEmptyRowsToggle={handleIncludeEmptyRowsToggle}
-            handleSearchColumnToggle={handleSearchColumnToggle}
-            handleSecondarySearchColumnToggle={handleSecondarySearchColumnToggle}
-            handleSelectAllDisplayColumns={handleSelectAllDisplayColumns}
-            handleSelectAllSecondaryDisplayColumns={handleSelectAllSecondaryDisplayColumns}
-            handleDisplayColumnToggle={handleDisplayColumnToggle}
-            handleSecondaryDisplayColumnToggle={handleSecondaryDisplayColumnToggle}
-            moveDisplayColumn={moveDisplayColumn}
-            moveSecondaryDisplayColumn={moveSecondaryDisplayColumn}
-            handleColumnTypeChange={handleColumnTypeChange}
-            handleColumnColorChange={handleColumnColorChange}
-            setNewPrimaryTemplateName={setNewPrimaryTemplateName}
-            setNewSecondaryTemplateName={setNewSecondaryTemplateName}
-            handleSaveTemplate={handleSaveTemplate}
-            handleLoadTemplate={handleLoadTemplate}
-            handleDeleteTemplate={handleDeleteTemplate}
-            handleSearchCriteriaChange={handleSearchCriteriaChange}
-            handleSearchOperatorChange={handleSearchOperatorChange}
-            handleClearSearchCriteria={handleClearSearchCriteria}
-          />
-        </div>
+            {/* Scrollable Rail Content */}
+            <div className="flex-1 overflow-y-auto p-3 space-y-3">
+              <div className={railSection === 'query' ? 'block' : 'hidden'}>
+                <QueryBuilder
+                  activeTab={activeTab}
+                  setActiveTab={setActiveTab}
+                  primaryDataHeaders={primaryDataHeaders}
+                  secondaryDataHeaders={secondaryDataHeaders}
+                  searchColumns={searchColumns}
+                  secondarySearchColumns={secondarySearchColumns}
+                  displayColumns={primaryDisplayColumns}
+                  secondaryDisplayColumns={secondaryDisplayColumns}
+                  columnTypes={columnTypes}
+                  columnColors={columnColors}
+                  primaryDisplayTemplates={primaryDisplayTemplates}
+                  secondaryDisplayTemplates={secondaryDisplayTemplates}
+                  newPrimaryTemplateName={newPrimaryTemplateName}
+                  newSecondaryTemplateName={newSecondaryTemplateName}
+                  searchCriteria={searchCriteria}
+                  secondarySearchCriteria={secondarySearchCriteria}
+                  isProcessing={isProcessing}
+                  currentTheme={currentTheme}
+                  includeEmptyRowsInResults={includeEmptyRowsInResults}
+                  handleIncludeEmptyRowsToggle={handleIncludeEmptyRowsToggle}
+                  handleSearchColumnToggle={handleSearchColumnToggle}
+                  handleSecondarySearchColumnToggle={handleSecondarySearchColumnToggle}
+                  handleSelectAllDisplayColumns={handleSelectAllDisplayColumns}
+                  handleSelectAllSecondaryDisplayColumns={handleSelectAllSecondaryDisplayColumns}
+                  handleDisplayColumnToggle={handleDisplayColumnToggle}
+                  handleSecondaryDisplayColumnToggle={handleSecondaryDisplayColumnToggle}
+                  moveDisplayColumn={moveDisplayColumn}
+                  moveSecondaryDisplayColumn={moveSecondaryDisplayColumn}
+                  handleColumnTypeChange={handleColumnTypeChange}
+                  handleColumnColorChange={handleColumnColorChange}
+                  setNewPrimaryTemplateName={setNewPrimaryTemplateName}
+                  setNewSecondaryTemplateName={setNewSecondaryTemplateName}
+                  handleSaveTemplate={handleSaveTemplate}
+                  handleLoadTemplate={handleLoadTemplate}
+                  handleDeleteTemplate={handleDeleteTemplate}
+                  handleSearchCriteriaChange={handleSearchCriteriaChange}
+                  handleSearchOperatorChange={handleSearchOperatorChange}
+                  handleClearSearchCriteria={handleClearSearchCriteria}
+                />
+              </div>
 
-        <div className="lg:col-span-3">
+              <div className={railSection === 'sources' ? 'block' : 'hidden'}>
+                <DataSourceManager
+                  primaryDataHeaders={primaryDataHeaders}
+                  primaryFileName={primaryFileName}
+                  primaryFileList={primaryFileList}
+                  secondaryDataHeaders={secondaryDataHeaders}
+                  secondaryFileName={secondaryFileName}
+                  secondaryFileList={secondaryFileList}
+                  primaryRowCount={primaryRowCount}
+                  secondaryRowCount={secondaryRowCount}
+                  primaryAppendIdColumn={primaryAppendIdColumn}
+                  setPrimaryAppendIdColumn={setPrimaryAppendIdColumn}
+                  secondaryAppendIdColumn={secondaryAppendIdColumn}
+                  setSecondaryAppendIdColumn={setSecondaryAppendIdColumn}
+                  isLoadingFile={isLoadingFile}
+                  uploadProgress={uploadProgress}
+                  backupProgress={backupProgress}
+                  swapProgress={swapProgress}
+                  primaryFileInputRef={primaryFileInputRef}
+                  secondaryFileInputRef={secondaryFileInputRef}
+                  handleFileChange={handleFileChange}
+                  handleUploadClick={handleUploadClick}
+                  handleSwapFiles={handleSwapFiles}
+                  isLinkingEnabled={isLinkingEnabled}
+                  primaryLinkColumn={primaryLinkColumn}
+                  setPrimaryLinkColumn={setPrimaryLinkColumn}
+                  secondaryLinkColumn={secondaryLinkColumn}
+                  setSecondaryLinkColumn={setSecondaryLinkColumn}
+                  currentTheme={currentTheme}
+                  openConvertDialog={() => setIsConvertDialogOpen(true)}
+                  handleConvertAllScientific={handleConvertAllScientific}
+                  handleExportBackup={handleExportBackup}
+                  handleImportBackup={handleImportBackup}
+                  storageEstimate={storageEstimate}
+                />
+              </div>
+            </div>
+          </aside>
+        )}
+
+        {/* Main Right Results Canvas */}
+        <main className="flex-1 min-w-0 flex flex-col min-h-0 p-3 sm:p-4 overflow-hidden">
           <ResultsDisplay
             activeTab={activeTab}
             setActiveTab={setActiveTab}
@@ -402,7 +531,7 @@ export default function App() {
             formatCell={formatCell}
             secondaryDataHeaders={secondaryDataHeaders}
           />
-        </div>
+        </main>
       </div>
 
       <SecondaryDataDialog
@@ -496,6 +625,6 @@ export default function App() {
         </AlertDialogContent>
       </AlertDialog>
       <Toaster />
-    </main>
+    </div>
   );
 }

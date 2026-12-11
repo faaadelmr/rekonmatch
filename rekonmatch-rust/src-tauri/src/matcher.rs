@@ -1,4 +1,7 @@
-use crate::models::{AppendSummary, DatasetMeta, DatasetSide, Row, SearchCriterion, SearchOperator};
+use crate::db::compact_row_to_map;
+use crate::models::{
+    AppendSummary, CompactRow, DatasetMeta, DatasetSide, Row, SearchCriterion, SearchOperator,
+};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
@@ -6,31 +9,90 @@ use std::sync::Mutex;
 #[derive(Default)]
 pub struct StoredDataset {
     pub meta: DatasetMeta,
-    pub rows: Vec<Row>,
-    pub lower_rows: Vec<HashMap<String, String>>,
-    pub equals_indexes: HashMap<String, HashMap<String, Vec<usize>>>,
+    pub loaded: bool,
+    pub rows: Vec<CompactRow>,
+    pub col_index: HashMap<String, usize>,
+    pub lower_cols: HashMap<usize, Vec<String>>,
+    pub equals_indexes: HashMap<usize, HashMap<String, Vec<usize>>>,
 }
 
 impl StoredDataset {
-    pub fn from_rows(meta: DatasetMeta, rows: Vec<Row>) -> Self {
-        let mut lower_rows = Vec::with_capacity(rows.len());
-        for row in &rows {
-            lower_rows.push(build_lower_row(row));
-        }
+    pub fn from_meta_unloaded(meta: DatasetMeta) -> Self {
+        let col_index = build_col_index(&meta.headers);
+        let loaded = meta.row_count == 0;
         Self {
             meta,
-            rows,
-            lower_rows,
+            loaded,
+            rows: Vec::new(),
+            col_index,
+            lower_cols: HashMap::new(),
             equals_indexes: HashMap::new(),
         }
     }
 
+    pub fn from_compact(meta: DatasetMeta, rows: Vec<CompactRow>) -> Self {
+        let col_index = build_col_index(&meta.headers);
+        Self {
+            meta,
+            loaded: true,
+            rows,
+            col_index,
+            lower_cols: HashMap::new(),
+            equals_indexes: HashMap::new(),
+        }
+    }
+
+    pub fn invalidate_indexes(&mut self) {
+        self.lower_cols.clear();
+        self.equals_indexes.clear();
+        self.col_index = build_col_index(&self.meta.headers);
+    }
+
     pub fn clear(&mut self) {
         self.meta = DatasetMeta::default();
+        self.loaded = true;
         self.rows.clear();
-        self.lower_rows.clear();
+        self.col_index.clear();
+        self.lower_cols.clear();
         self.equals_indexes.clear();
     }
+
+    fn ensure_lower_col(&mut self, col_idx: usize) {
+        if self.lower_cols.contains_key(&col_idx) {
+            return;
+        }
+        let mut col_vals = Vec::with_capacity(self.rows.len());
+        for row in &self.rows {
+            let s = row
+                .get(col_idx)
+                .map(value_to_lower_string)
+                .unwrap_or_default();
+            col_vals.push(s);
+        }
+        self.lower_cols.insert(col_idx, col_vals);
+    }
+
+    fn ensure_equals_index(&mut self, col_idx: usize) {
+        if self.equals_indexes.contains_key(&col_idx) {
+            return;
+        }
+        self.ensure_lower_col(col_idx);
+        let mut map: HashMap<String, Vec<usize>> = HashMap::new();
+        if let Some(lower_col) = self.lower_cols.get(&col_idx) {
+            for (row_idx, val) in lower_col.iter().enumerate() {
+                map.entry(val.clone()).or_default().push(row_idx);
+            }
+        }
+        self.equals_indexes.insert(col_idx, map);
+    }
+}
+
+fn build_col_index(headers: &[String]) -> HashMap<String, usize> {
+    headers
+        .iter()
+        .enumerate()
+        .map(|(i, h)| (h.clone(), i))
+        .collect()
 }
 
 #[derive(Default)]
@@ -44,10 +106,10 @@ pub struct PendingUpload {
     pub side: DatasetSide,
     pub file_name: String,
     pub headers: Vec<String>,
-    pub rows: Vec<Row>,
+    pub rows: Vec<CompactRow>,
 }
 
-fn value_to_lower_string(val: &Value) -> String {
+pub fn value_to_lower_string(val: &Value) -> String {
     match val {
         Value::Null => String::new(),
         Value::String(s) => s.to_lowercase(),
@@ -55,14 +117,6 @@ fn value_to_lower_string(val: &Value) -> String {
         Value::Bool(b) => b.to_string(),
         other => other.to_string().to_lowercase(),
     }
-}
-
-pub fn build_lower_row(row: &Row) -> HashMap<String, String> {
-    let mut map = HashMap::with_capacity(row.len());
-    for (k, v) in row {
-        map.insert(k.clone(), value_to_lower_string(v));
-    }
-    map
 }
 
 fn check_match(lower_val: &str, operator: SearchOperator, lower_term: &str) -> bool {
@@ -113,15 +167,13 @@ pub fn run_query(
         parsed_criteria_by_row.push(row_criteria);
     }
 
-    // Pre-build index maps for columns using `Equals`
+    // Build on-demand lowercase columns & equals indexes ONLY for searched columns
     for (col, crit) in active_criteria {
-        if crit.operator == SearchOperator::Equals && !dataset.equals_indexes.contains_key(col) {
-            let mut map: HashMap<String, Vec<usize>> = HashMap::new();
-            for (i, l_row) in dataset.lower_rows.iter().enumerate() {
-                let val = l_row.get(col).map(String::as_str).unwrap_or("").to_string();
-                map.entry(val).or_default().push(i);
+        if let Some(&col_idx) = dataset.col_index.get(col) {
+            dataset.ensure_lower_col(col_idx);
+            if crit.operator == SearchOperator::Equals {
+                dataset.ensure_equals_index(col_idx);
             }
-            dataset.equals_indexes.insert(col.clone(), map);
         }
     }
 
@@ -160,17 +212,20 @@ pub fn run_query(
             continue;
         }
 
-        let equals_col = term_row.iter().find_map(|(col, term)| {
+        let equals_col: Option<(usize, &str)> = term_row.iter().find_map(|(col, term)| {
             if !term.is_empty()
                 && active_criteria.get(col).map(|c| c.operator) == Some(SearchOperator::Equals)
             {
-                Some(col.as_str())
+                dataset
+                    .col_index
+                    .get(col)
+                    .map(|&idx| (idx, term.as_str()))
             } else {
                 None
             }
         });
 
-        let active_entries: Vec<(&str, SearchOperator, &str)> = term_row
+        let active_entries: Vec<(Option<usize>, SearchOperator, &str)> = term_row
             .iter()
             .filter_map(|(col, term)| {
                 if term.is_empty() {
@@ -178,38 +233,44 @@ pub fn run_query(
                 } else {
                     active_criteria
                         .get(col)
-                        .map(|c| (col.as_str(), c.operator, term.as_str()))
+                        .map(|c| (dataset.col_index.get(col).copied(), c.operator, term.as_str()))
                 }
             })
             .collect();
 
         let mut match_indices = Vec::new();
-        if let Some(eq_col) = equals_col {
-            let term_val = term_row.get(eq_col).map(String::as_str).unwrap_or("");
+        if let Some((eq_col_idx, term_val)) = equals_col {
             if let Some(candidates) = dataset
                 .equals_indexes
-                .get(eq_col)
+                .get(&eq_col_idx)
                 .and_then(|idx_map| idx_map.get(term_val))
             {
-                for &idx in candidates {
-                    let l_row = &dataset.lower_rows[idx];
-                    let matched = active_entries.iter().all(|(col, op, term)| {
-                        let cell_val = l_row.get(*col).map(String::as_str).unwrap_or("");
+                for &row_idx in candidates {
+                    let matched = active_entries.iter().all(|(col_opt, op, term)| {
+                        let cell_val = col_opt
+                            .and_then(|ci| dataset.lower_cols.get(&ci))
+                            .and_then(|v| v.get(row_idx))
+                            .map(String::as_str)
+                            .unwrap_or("");
                         check_match(cell_val, *op, term)
                     });
                     if matched {
-                        match_indices.push(idx);
+                        match_indices.push(row_idx);
                     }
                 }
             }
         } else {
-            for (idx, l_row) in dataset.lower_rows.iter().enumerate() {
-                let matched = active_entries.iter().all(|(col, op, term)| {
-                    let cell_val = l_row.get(*col).map(String::as_str).unwrap_or("");
+            for row_idx in 0..dataset.rows.len() {
+                let matched = active_entries.iter().all(|(col_opt, op, term)| {
+                    let cell_val = col_opt
+                        .and_then(|ci| dataset.lower_cols.get(&ci))
+                        .and_then(|v| v.get(row_idx))
+                        .map(String::as_str)
+                        .unwrap_or("");
                     check_match(cell_val, *op, term)
                 });
                 if matched {
-                    match_indices.push(idx);
+                    match_indices.push(row_idx);
                 }
             }
         }
@@ -218,7 +279,7 @@ pub fn run_query(
             let mut new_matches_found = 0usize;
             for row_idx in match_indices {
                 if found_row_indices.insert(row_idx) {
-                    let mut out_row = dataset.rows[row_idx].clone();
+                    let mut out_row = compact_row_to_map(&dataset.meta.headers, &dataset.rows[row_idx]);
                     out_row.insert("__searchCriteria".into(), search_criteria_val.clone());
                     final_results.push(out_row);
                     new_matches_found += 1;
@@ -245,19 +306,65 @@ pub fn run_query(
     final_results
 }
 
-pub fn merge_append_rows(
-    existing: &mut Vec<Row>,
-    incoming: Vec<Row>,
+pub fn align_rows_to_headers(
+    incoming: Vec<CompactRow>,
+    incoming_headers: &[String],
+    target_headers: &[String],
+) -> Vec<CompactRow> {
+    if incoming_headers == target_headers {
+        return incoming;
+    }
+    let incoming_map: HashMap<&str, usize> = incoming_headers
+        .iter()
+        .enumerate()
+        .map(|(i, h)| (h.as_str(), i))
+        .collect();
+    let mapping: Vec<Option<usize>> = target_headers
+        .iter()
+        .map(|h| incoming_map.get(h.as_str()).copied())
+        .collect();
+
+    incoming
+        .into_iter()
+        .map(|row| {
+            mapping
+                .iter()
+                .map(|opt| {
+                    opt.and_then(|idx| row.get(idx).cloned())
+                        .unwrap_or_else(|| Value::String(String::new()))
+                })
+                .collect()
+        })
+        .collect()
+}
+
+pub fn merge_append_compact(
+    existing: &mut Vec<CompactRow>,
+    target_headers: &[String],
+    incoming: Vec<CompactRow>,
+    incoming_headers: &[String],
     id_column: Option<&str>,
 ) -> AppendSummary {
+    // Pad existing rows if target_headers grew
+    for row in existing.iter_mut() {
+        if row.len() < target_headers.len() {
+            row.resize(target_headers.len(), Value::String(String::new()));
+        }
+    }
+
+    let aligned = align_rows_to_headers(incoming, incoming_headers, target_headers);
     let mut added = 0usize;
     let mut updated = 0usize;
     let mut duplicates = 0usize;
 
-    if let Some(id_col) = id_column.filter(|s| !s.trim().is_empty()) {
+    let id_col_idx = id_column
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|col| target_headers.iter().position(|h| h == col));
+
+    if let Some(col_idx) = id_col_idx {
         let mut id_index: HashMap<String, usize> = HashMap::with_capacity(existing.len());
         for (idx, row) in existing.iter().enumerate() {
-            if let Some(val) = row.get(id_col) {
+            if let Some(val) = row.get(col_idx) {
                 let key = value_to_lower_string(val);
                 if !key.is_empty() {
                     id_index.insert(key, idx);
@@ -265,8 +372,8 @@ pub fn merge_append_rows(
             }
         }
 
-        for row in incoming {
-            let key = row.get(id_col).map(value_to_lower_string).unwrap_or_default();
+        for row in aligned {
+            let key = row.get(col_idx).map(value_to_lower_string).unwrap_or_default();
             if !key.is_empty() {
                 if let Some(&existing_idx) = id_index.get(&key) {
                     existing[existing_idx] = row;
@@ -284,7 +391,7 @@ pub fn merge_append_rows(
             .map(|r| serde_json::to_string(r).unwrap_or_default())
             .collect();
 
-        for row in incoming {
+        for row in aligned {
             let sig = serde_json::to_string(&row).unwrap_or_default();
             if seen.insert(sig) {
                 existing.push(row);
@@ -316,14 +423,12 @@ mod tests {
             headers: vec!["ID".into(), "Name".into()],
             row_count: 2,
         };
-        let mut r1 = Row::new();
-        r1.insert("ID".into(), json!("INV-001"));
-        r1.insert("Name".into(), json!("Alpha"));
-        let mut r2 = Row::new();
-        r2.insert("ID".into(), json!("INV-002"));
-        r2.insert("Name".into(), json!("Beta"));
+        let rows = vec![
+            vec![json!("INV-001"), json!("Alpha")],
+            vec![json!("INV-002"), json!("Beta")],
+        ];
 
-        let mut ds = StoredDataset::from_rows(meta, vec![r1, r2]);
+        let mut ds = StoredDataset::from_compact(meta, rows);
         let mut criteria = HashMap::new();
         criteria.insert(
             "ID".into(),
@@ -341,32 +446,18 @@ mod tests {
     }
 
     #[test]
-    fn test_merge_append_with_id_column() {
-        let mut existing = vec![{
-            let mut r = Row::new();
-            r.insert("ID".into(), json!("1"));
-            r.insert("Amount".into(), json!(100));
-            r
-        }];
+    fn test_merge_append_compact_with_id_column() {
+        let headers = vec!["ID".into(), "Amount".into()];
+        let mut existing = vec![vec![json!("1"), json!(100)]];
         let incoming = vec![
-            {
-                let mut r = Row::new();
-                r.insert("ID".into(), json!("1"));
-                r.insert("Amount".into(), json!(200));
-                r
-            },
-            {
-                let mut r = Row::new();
-                r.insert("ID".into(), json!("2"));
-                r.insert("Amount".into(), json!(300));
-                r
-            },
+            vec![json!("1"), json!(200)],
+            vec![json!("2"), json!(300)],
         ];
 
-        let summary = merge_append_rows(&mut existing, incoming, Some("ID"));
+        let summary = merge_append_compact(&mut existing, &headers, incoming, &headers, Some("ID"));
         assert_eq!(summary.updated, 1);
         assert_eq!(summary.added, 1);
         assert_eq!(existing.len(), 2);
-        assert_eq!(existing[0].get("Amount"), Some(&json!(200)));
+        assert_eq!(existing[0][1], json!(200));
     }
 }

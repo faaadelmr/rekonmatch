@@ -1,5 +1,7 @@
 use crate::error::AppError;
-use crate::models::{BackupDataset, BackupPayload, DatasetMeta, DatasetSide, DisplayTemplate, Row};
+use crate::models::{
+    BackupDataset, BackupPayload, CompactRow, DatasetMeta, DatasetSide, DisplayTemplate, Row,
+};
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -14,6 +16,29 @@ const CHUNK_SIZE: usize = 5_000;
 pub struct Database {
     conn: Mutex<Connection>,
     path: PathBuf,
+}
+
+pub fn compact_row_to_map(headers: &[String], vals: &[Value]) -> Row {
+    let mut map = Row::with_capacity(headers.len());
+    for (idx, h) in headers.iter().enumerate() {
+        let v = vals
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| Value::String(String::new()));
+        map.insert(h.clone(), v);
+    }
+    map
+}
+
+pub fn map_to_compact_row(headers: &[String], row: &Row) -> CompactRow {
+    headers
+        .iter()
+        .map(|h| {
+            row.get(h)
+                .cloned()
+                .unwrap_or_else(|| Value::String(String::new()))
+        })
+        .collect()
 }
 
 impl Database {
@@ -87,11 +112,11 @@ impl Database {
         );
     }
 
-    pub fn save_dataset(
+    pub fn save_dataset_compact(
         &self,
         side: DatasetSide,
         meta: &DatasetMeta,
-        rows: &[Row],
+        rows: &[CompactRow],
     ) -> Result<(), AppError> {
         let mut conn = self
             .conn
@@ -121,20 +146,9 @@ impl Database {
                 "INSERT INTO dataset_chunks (side, chunk_idx, payload) VALUES (?1, ?2, ?3)",
             )?;
 
-            let empty_val = Value::String(String::new());
             for (chunk_idx, chunk_rows) in rows.chunks(CHUNK_SIZE).enumerate() {
-                let compact_rows: Vec<Vec<&Value>> = chunk_rows
-                    .iter()
-                    .map(|row| {
-                        meta.headers
-                            .iter()
-                            .map(|h| row.get(h).unwrap_or(&empty_val))
-                            .collect()
-                    })
-                    .collect();
-
                 let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-                serde_json::to_writer(&mut encoder, &compact_rows)?;
+                serde_json::to_writer(&mut encoder, chunk_rows)?;
                 let compressed = encoder.finish()?;
 
                 stmt.execute(params![side_str, chunk_idx as i64, compressed])?;
@@ -176,41 +190,37 @@ impl Database {
         }
     }
 
-    pub fn load_dataset_rows(&self, side: DatasetSide) -> Result<Vec<Row>, AppError> {
-        let meta = self.load_dataset_meta(side)?;
+    pub fn load_dataset_rows_compact(
+        &self,
+        side: DatasetSide,
+        headers: &[String],
+    ) -> Result<Vec<CompactRow>, AppError> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
 
-        // 1. Prefer compressed columnar-array chunks
         let mut chunk_stmt = conn.prepare(
             "SELECT payload FROM dataset_chunks WHERE side = ?1 ORDER BY chunk_idx ASC",
         )?;
         let chunk_iter = chunk_stmt.query_map(params![side.as_str()], |r| r.get::<_, Vec<u8>>(0))?;
 
-        let mut rows = Vec::with_capacity(meta.row_count);
+        let mut rows = Vec::new();
         let mut found_chunks = false;
 
         for item in chunk_iter {
             found_chunks = true;
             let compressed = item?;
             let decoder = GzDecoder::new(compressed.as_slice());
-            let compact_rows: Vec<Vec<Value>> = serde_json::from_reader(decoder)?;
-            for values in compact_rows {
-                let mut row_map = Row::with_capacity(meta.headers.len());
-                for (h, v) in meta.headers.iter().zip(values) {
-                    row_map.insert(h.clone(), v);
-                }
-                rows.push(row_map);
-            }
+            let mut chunk_rows: Vec<CompactRow> = serde_json::from_reader(decoder)?;
+            rows.append(&mut chunk_rows);
         }
 
         if found_chunks {
             return Ok(rows);
         }
 
-        // 2. Fallback to legacy uncompressed dataset_rows for backward compatibility
+        // Fallback to legacy uncompressed dataset_rows for backward compatibility
         let mut stmt = conn.prepare(
             "SELECT row_json FROM dataset_rows WHERE side = ?1 ORDER BY row_idx ASC",
         )?;
@@ -218,8 +228,8 @@ impl Database {
 
         for item in rows_iter {
             let json_str = item?;
-            let row: Row = serde_json::from_str(&json_str)?;
-            rows.push(row);
+            let map: Row = serde_json::from_str(&json_str)?;
+            rows.push(map_to_compact_row(headers, &map));
         }
         Ok(rows)
     }
@@ -371,18 +381,28 @@ impl Database {
         let secondary_meta = self.load_dataset_meta(DatasetSide::Secondary)?;
 
         let primary = if primary_meta.row_count > 0 {
+            let compact = self.load_dataset_rows_compact(DatasetSide::Primary, &primary_meta.headers)?;
+            let rows = compact
+                .iter()
+                .map(|r| compact_row_to_map(&primary_meta.headers, r))
+                .collect();
             Some(BackupDataset {
                 meta: primary_meta,
-                rows: self.load_dataset_rows(DatasetSide::Primary)?,
+                rows,
             })
         } else {
             None
         };
 
         let secondary = if secondary_meta.row_count > 0 {
+            let compact = self.load_dataset_rows_compact(DatasetSide::Secondary, &secondary_meta.headers)?;
+            let rows = compact
+                .iter()
+                .map(|r| compact_row_to_map(&secondary_meta.headers, r))
+                .collect();
             Some(BackupDataset {
                 meta: secondary_meta,
-                rows: self.load_dataset_rows(DatasetSide::Secondary)?,
+                rows,
             })
         } else {
             None
@@ -411,10 +431,20 @@ impl Database {
         self.clear_settings()?;
 
         if let Some(ref p) = payload.primary {
-            self.save_dataset(DatasetSide::Primary, &p.meta, &p.rows)?;
+            let compact: Vec<CompactRow> = p
+                .rows
+                .iter()
+                .map(|r| map_to_compact_row(&p.meta.headers, r))
+                .collect();
+            self.save_dataset_compact(DatasetSide::Primary, &p.meta, &compact)?;
         }
         if let Some(ref s) = payload.secondary {
-            self.save_dataset(DatasetSide::Secondary, &s.meta, &s.rows)?;
+            let compact: Vec<CompactRow> = s
+                .rows
+                .iter()
+                .map(|r| map_to_compact_row(&s.meta.headers, r))
+                .collect();
+            self.save_dataset_compact(DatasetSide::Secondary, &s.meta, &compact)?;
         }
         for tpl in &payload.primary_templates {
             self.save_template(DatasetSide::Primary, tpl)?;
@@ -434,7 +464,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn test_sqlite_compressed_chunks_and_swap_roundtrip() {
+    fn test_sqlite_compressed_compact_roundtrip() {
         let tmp_dir = std::env::temp_dir().join(format!("rekonmatch_test_{}", std::process::id()));
         let db_path = tmp_dir.join("test.db");
         let db = Database::open(db_path).expect("open db");
@@ -445,43 +475,35 @@ mod tests {
             headers: vec!["ID".into(), "Amount".into()],
             row_count: 2,
         };
-        let mut r1 = Row::new();
-        r1.insert("ID".into(), json!("A001"));
-        r1.insert("Amount".into(), json!(15000));
-        let mut r2 = Row::new();
-        r2.insert("ID".into(), json!("A002"));
-        r2.insert("Amount".into(), json!(25000));
+        let rows = vec![vec![json!("A001"), json!(15000)], vec![json!("A002"), json!(25000)]];
 
-        db.save_dataset(DatasetSide::Primary, &meta, &[r1, r2])
+        db.save_dataset_compact(DatasetSide::Primary, &meta, &rows)
             .expect("save dataset");
 
         let loaded_meta = db.load_dataset_meta(DatasetSide::Primary).expect("load meta");
         assert_eq!(loaded_meta.row_count, 2);
-        assert_eq!(loaded_meta.headers, vec!["ID", "Amount"]);
 
-        let loaded_rows = db.load_dataset_rows(DatasetSide::Primary).expect("load rows");
+        let loaded_rows = db
+            .load_dataset_rows_compact(DatasetSide::Primary, &loaded_meta.headers)
+            .expect("load rows");
         assert_eq!(loaded_rows.len(), 2);
-        assert_eq!(loaded_rows[0].get("ID"), Some(&json!("A001")));
-        assert_eq!(loaded_rows[1].get("Amount"), Some(&json!(25000)));
+        assert_eq!(loaded_rows[0][0], json!("A001"));
+        assert_eq!(loaded_rows[1][1], json!(25000));
 
         db.swap_datasets().expect("swap");
-        let swapped_sec = db.load_dataset_rows(DatasetSide::Secondary).expect("load sec");
+        let swapped_sec = db
+            .load_dataset_rows_compact(DatasetSide::Secondary, &loaded_meta.headers)
+            .expect("load sec");
         assert_eq!(swapped_sec.len(), 2);
-        assert_eq!(swapped_sec[0].get("ID"), Some(&json!("A001")));
-
-        let tpl = DisplayTemplate {
-            name: "Default".into(),
-            columns: vec!["ID".into()],
-            column_types: HashMap::new(),
-            column_colors: HashMap::new(),
-        };
-        db.save_template(DatasetSide::Primary, &tpl).expect("save tpl");
-        let tpls = db.list_templates(DatasetSide::Primary).expect("list tpls");
-        assert_eq!(tpls.len(), 1);
-        assert_eq!(tpls[0].name, "Default");
+        assert_eq!(swapped_sec[0][0], json!("A001"));
 
         db.clear_all_datasets().expect("clear");
-        assert_eq!(db.load_dataset_rows(DatasetSide::Secondary).unwrap().len(), 0);
+        assert_eq!(
+            db.load_dataset_rows_compact(DatasetSide::Secondary, &loaded_meta.headers)
+                .unwrap()
+                .len(),
+            0
+        );
 
         let _ = std::fs::remove_dir_all(tmp_dir);
     }

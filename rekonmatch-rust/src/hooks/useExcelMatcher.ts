@@ -517,68 +517,33 @@ export const useExcelMatcher = () => {
         if (filePaths.length === 0) return;
 
         const appendIdCol = fileType === 'primary' ? primaryAppendIdColumn : secondaryAppendIdColumn;
+        const append = action === 'append';
         setIsLoadingFile(fileType);
 
-        let totalAdded = 0;
-        let totalUpdated = 0;
-        let totalDuplicates = 0;
-        let lastResult: ImportResult | null = null;
-        let lastAppend = false;
+        const labelDetail =
+          filePaths.length > 1
+            ? `${filePaths.length} berkas dipilih`
+            : filePaths[0].split(/[/\\]/).pop() || filePaths[0];
 
-        for (let i = 0; i < filePaths.length; i++) {
-          const filePath = filePaths[i];
-          const fileName = filePath.split(/[/\\]/).pop() || filePath;
-          const append = action === 'append' || i > 0;
-          const pct = Math.max(10, Math.round(((i + 0.5) / filePaths.length) * 100));
+        setUploadProgress({
+          fileType,
+          stage:
+            filePaths.length > 1
+              ? `Memproses ${filePaths.length} berkas sekaligus...`
+              : 'Membaca & memproses data...',
+          percent: 45,
+          detail: labelDetail,
+        });
 
-          setUploadProgress({
-            fileType,
-            stage:
-              filePaths.length > 1
-                ? `Memproses berkas ${i + 1} dari ${filePaths.length}...`
-                : 'Membaca & memproses data...',
-            percent: pct,
-            detail: fileName,
-          });
+        const res = await invoke<ImportResult>('import_files_from_paths', {
+          side: fileType,
+          filePaths,
+          append,
+          appendIdCol: appendIdCol || null,
+        });
 
-          const res = await invoke<ImportResult>('import_file_from_path', {
-            side: fileType,
-            filePath,
-            append,
-            appendIdCol: appendIdCol || null,
-          });
-
-          if (res.headersMismatch) {
-            applyImportResult(fileType, res, append);
-            return;
-          }
-
-          lastResult = res;
-          lastAppend = append;
-          if (res.appendSummary) {
-            totalAdded += res.appendSummary.added;
-            totalUpdated += res.appendSummary.updated;
-            totalDuplicates += res.appendSummary.duplicates;
-          }
-        }
-
-        if (lastResult) {
-          setUploadProgress({ fileType, stage: 'Selesai', percent: 100, detail: `${filePaths.length} berkas diproses` });
-          if (filePaths.length > 1 && lastResult.appendSummary) {
-            const combinedRes: ImportResult = {
-              ...lastResult,
-              appendSummary: {
-                added: totalAdded,
-                updated: totalUpdated,
-                duplicates: totalDuplicates,
-                totalRows: lastResult.meta.rowCount,
-              },
-            };
-            applyImportResult(fileType, combinedRes, lastAppend);
-          } else {
-            applyImportResult(fileType, lastResult, lastAppend);
-          }
-        }
+        setUploadProgress({ fileType, stage: 'Selesai', percent: 100, detail: labelDetail });
+        applyImportResult(fileType, res, append);
       } catch (err: any) {
         toast({ title: 'Gagal membaca file', description: String(err), variant: 'destructive' });
       } finally {

@@ -7,6 +7,7 @@ mod models;
 
 use db::Database;
 use matcher::MatcherState;
+use std::sync::Arc;
 use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -22,12 +23,13 @@ pub fn run() {
             let database =
                 Database::open(db_path).map_err(|e| std::io::Error::other(e.to_string()))?;
 
-            app.manage(database);
-            app.manage(MatcherState::default());
+            app.manage(Arc::new(database));
+            app.manage(Arc::new(MatcherState::default()));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             commands::load_initial_state,
+            commands::import_files_from_paths,
             commands::import_file_from_path,
             commands::import_file_from_bytes,
             commands::confirm_append_rows,

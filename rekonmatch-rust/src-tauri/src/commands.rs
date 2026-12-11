@@ -1,18 +1,20 @@
-use crate::db::Database;
+use crate::db::{compact_row_to_map, map_to_compact_row, Database};
 use crate::error::AppError;
 use crate::excel::{
-    export_to_excel, parse_spreadsheet_bytes, parse_spreadsheet_file, scientific_to_full,
+    export_to_excel, parse_spreadsheet_bytes_compact, parse_spreadsheet_file_compact,
+    scientific_to_full,
 };
 use crate::matcher::{
-    merge_append_rows, run_query, MatcherState, PendingUpload, StoredDataset,
+    merge_append_compact, run_query, MatcherState, PendingUpload, StoredDataset,
 };
 use crate::models::{
-    AppendSummary, DatasetMeta, DatasetSide, DisplayTemplate, ImportResult, InitialStatePayload,
-    Row, ScientificConvertResult, SearchCriterion,
+    AppendSummary, CompactRow, DatasetMeta, DatasetSide, DisplayTemplate, ImportResult,
+    InitialStatePayload, Row, ScientificConvertResult, SearchCriterion,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use tauri::State;
 
 fn get_dataset_mutex(
@@ -25,67 +27,109 @@ fn get_dataset_mutex(
     }
 }
 
-#[tauri::command]
-pub fn load_initial_state(
-    db: State<'_, Database>,
-    state: State<'_, MatcherState>,
-) -> Result<InitialStatePayload, AppError> {
-    let p_meta = db.load_dataset_meta(DatasetSide::Primary)?;
-    let s_meta = db.load_dataset_meta(DatasetSide::Secondary)?;
-
-    if p_meta.row_count > 0 {
-        let p_rows = db.load_dataset_rows(DatasetSide::Primary)?;
-        let mut guard = state
-            .primary
-            .lock()
-            .map_err(|_| AppError::Validation("State lock poisoned".into()))?;
-        *guard = StoredDataset::from_rows(p_meta.clone(), p_rows);
-    }
-    if s_meta.row_count > 0 {
-        let s_rows = db.load_dataset_rows(DatasetSide::Secondary)?;
-        let mut guard = state
-            .secondary
-            .lock()
-            .map_err(|_| AppError::Validation("State lock poisoned".into()))?;
-        *guard = StoredDataset::from_rows(s_meta.clone(), s_rows);
-    }
-
-    Ok(InitialStatePayload {
-        primary: p_meta,
-        secondary: s_meta,
-        primary_templates: db.list_templates(DatasetSide::Primary)?,
-        secondary_templates: db.list_templates(DatasetSide::Secondary)?,
-        settings: db.load_settings()?,
-        db_size_bytes: db.db_size_bytes(),
-    })
-}
-
-struct ImportRequest {
-    file_name: String,
-    headers: Vec<String>,
-    rows: Vec<Row>,
-    append: bool,
-    append_id_col: Option<String>,
-}
-
-fn process_imported_rows(
+fn ensure_dataset_loaded(
     db: &Database,
     state: &MatcherState,
     side: DatasetSide,
-    req: ImportRequest,
-) -> Result<ImportResult, AppError> {
-    let ImportRequest {
-        file_name,
-        headers,
-        rows,
-        append,
-        append_id_col,
-    } = req;
+) -> Result<(), AppError> {
+    let (needs_load, headers) = {
+        let ds = get_dataset_mutex(state, side)
+            .lock()
+            .map_err(|_| AppError::Validation("State lock poisoned".into()))?;
+        (!ds.loaded && ds.meta.row_count > 0, ds.meta.headers.clone())
+    };
 
-    if headers.is_empty() || rows.is_empty() {
-        return Err(AppError::Validation(
-            "File kosong atau tidak memiliki baris data yang valid.".into(),
-        ));
+    if !needs_load {
+        return Ok(());
+    }
+
+    let rows = db.load_dataset_rows_compact(side, &headers)?;
+    let mut ds = get_dataset_mutex(state, side)
+        .lock()
+        .map_err(|_| AppError::Validation("State lock poisoned".into()))?;
+    if !ds.loaded {
+        let meta = ds.meta.clone();
+        *ds = StoredDataset::from_compact(meta, rows);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn load_initial_state(
+    db: State<'_, Arc<Database>>,
+    state: State<'_, Arc<MatcherState>>,
+) -> Result<InitialStatePayload, AppError> {
+    let db_arc = db.inner().clone();
+    let state_arc = state.inner().clone();
+
+    let payload = tauri::async_runtime::spawn_blocking(move || -> Result<InitialStatePayload, AppError> {
+        let p_meta = db_arc.load_dataset_meta(DatasetSide::Primary)?;
+        let s_meta = db_arc.load_dataset_meta(DatasetSide::Secondary)?;
+
+        {
+            let mut p = state_arc
+                .primary
+                .lock()
+                .map_err(|_| AppError::Validation("Primary lock poisoned".into()))?;
+            if p.meta.row_count == 0 && p_meta.row_count > 0 {
+                *p = StoredDataset::from_meta_unloaded(p_meta.clone());
+            }
+        }
+        {
+            let mut s = state_arc
+                .secondary
+                .lock()
+                .map_err(|_| AppError::Validation("Secondary lock poisoned".into()))?;
+            if s.meta.row_count == 0 && s_meta.row_count > 0 {
+                *s = StoredDataset::from_meta_unloaded(s_meta.clone());
+            }
+        }
+
+        let payload = InitialStatePayload {
+            primary: p_meta,
+            secondary: s_meta,
+            primary_templates: db_arc.list_templates(DatasetSide::Primary)?,
+            secondary_templates: db_arc.list_templates(DatasetSide::Secondary)?,
+            settings: db_arc.load_settings()?,
+            db_size_bytes: db_arc.db_size_bytes(),
+        };
+
+        // Warm-load compressed rows in background so UI opens instantaneously (< 10 ms)
+        let bg_db = db_arc.clone();
+        let bg_state = state_arc.clone();
+        std::thread::spawn(move || {
+            let _ = ensure_dataset_loaded(&bg_db, &bg_state, DatasetSide::Primary);
+            let _ = ensure_dataset_loaded(&bg_db, &bg_state, DatasetSide::Secondary);
+        });
+
+        Ok(payload)
+    })
+    .await
+    .map_err(|e| AppError::Validation(e.to_string()))??;
+
+    Ok(payload)
+}
+
+struct BatchImportItem {
+    file_name: String,
+    headers: Vec<String>,
+    rows: Vec<CompactRow>,
+}
+
+fn apply_batch_import(
+    db: &Database,
+    state: &MatcherState,
+    side: DatasetSide,
+    items: Vec<BatchImportItem>,
+    append_initial: bool,
+    append_id_col: Option<String>,
+) -> Result<ImportResult, AppError> {
+    if items.is_empty() {
+        return Err(AppError::Validation("Tidak ada berkas untuk diimpor.".into()));
+    }
+
+    if append_initial {
+        ensure_dataset_loaded(db, state, side)?;
     }
 
     let ds_mutex = get_dataset_mutex(state, side);
@@ -93,176 +137,239 @@ fn process_imported_rows(
         .lock()
         .map_err(|_| AppError::Validation("State lock poisoned".into()))?;
 
-    if append && !ds.meta.headers.is_empty() {
-        let same_headers = ds.meta.headers == headers;
-        if !same_headers {
-            let mut pending_guard = state
-                .pending_upload
-                .lock()
-                .map_err(|_| AppError::Validation("Pending lock poisoned".into()))?;
-            *pending_guard = Some(PendingUpload {
-                side,
-                file_name,
-                headers: headers.clone(),
-                rows,
-            });
-            return Ok(ImportResult {
-                meta: ds.meta.clone(),
-                headers_mismatch: true,
-                expected_headers: ds.meta.headers.clone(),
-                incoming_headers: headers,
-                append_summary: None,
-            });
+    let mut total_added = 0usize;
+    let mut total_updated = 0usize;
+    let mut total_duplicates = 0usize;
+    let mut did_append = false;
+
+    for (idx, item) in items.into_iter().enumerate() {
+        if item.headers.is_empty() || item.rows.is_empty() {
+            return Err(AppError::Validation(format!(
+                "Berkas '{}' kosong atau tidak memiliki baris data yang valid.",
+                item.file_name
+            )));
         }
 
-        let summary = merge_append_rows(&mut ds.rows, rows, append_id_col.as_deref());
-        let mut file_list = ds.meta.file_list.clone();
-        if !file_list.contains(&file_name) {
-            file_list.push(file_name);
-        }
-        let merged_meta = DatasetMeta {
-            file_name: Some(file_list.join(", ")),
-            file_list,
-            headers: ds.meta.headers.clone(),
-            row_count: ds.rows.len(),
-        };
-        let rebuilt = StoredDataset::from_rows(merged_meta.clone(), std::mem::take(&mut ds.rows));
-        *ds = rebuilt;
-        db.save_dataset(side, &merged_meta, &ds.rows)?;
+        let is_append = (append_initial || idx > 0) && !ds.meta.headers.is_empty();
+        if is_append {
+            if ds.meta.headers != item.headers {
+                // Persist any earlier files in the batch before pausing for mismatch confirmation
+                if idx > 0 {
+                    db.save_dataset_compact(side, &ds.meta, &ds.rows)?;
+                }
+                let mut pending_guard = state
+                    .pending_upload
+                    .lock()
+                    .map_err(|_| AppError::Validation("Pending lock poisoned".into()))?;
+                *pending_guard = Some(PendingUpload {
+                    side,
+                    file_name: item.file_name,
+                    headers: item.headers.clone(),
+                    rows: item.rows,
+                });
+                return Ok(ImportResult {
+                    meta: ds.meta.clone(),
+                    headers_mismatch: true,
+                    expected_headers: ds.meta.headers.clone(),
+                    incoming_headers: item.headers,
+                    append_summary: None,
+                });
+            }
 
-        return Ok(ImportResult {
-            meta: merged_meta,
-            headers_mismatch: false,
-            expected_headers: Vec::new(),
-            incoming_headers: Vec::new(),
-            append_summary: Some(summary),
-        });
+            let target_headers = ds.meta.headers.clone();
+            let summary = merge_append_compact(
+                &mut ds.rows,
+                &target_headers,
+                item.rows,
+                &item.headers,
+                append_id_col.as_deref(),
+            );
+            total_added += summary.added;
+            total_updated += summary.updated;
+            total_duplicates += summary.duplicates;
+            did_append = true;
+
+            if !ds.meta.file_list.contains(&item.file_name) {
+                ds.meta.file_list.push(item.file_name);
+            }
+            ds.meta.file_name = Some(ds.meta.file_list.join(", "));
+            ds.meta.row_count = ds.rows.len();
+            ds.invalidate_indexes();
+        } else {
+            let meta = DatasetMeta {
+                file_name: Some(item.file_name.clone()),
+                file_list: vec![item.file_name],
+                headers: item.headers,
+                row_count: item.rows.len(),
+            };
+            *ds = StoredDataset::from_compact(meta, item.rows);
+        }
     }
 
-    let meta = DatasetMeta {
-        file_name: Some(file_name.clone()),
-        file_list: vec![file_name],
-        headers: headers.clone(),
-        row_count: rows.len(),
-    };
-    let stored = StoredDataset::from_rows(meta.clone(), rows);
-    db.save_dataset(side, &meta, &stored.rows)?;
-    *ds = stored;
+    // Write compressed chunks to SQLite ONCE for the entire batch
+    db.save_dataset_compact(side, &ds.meta, &ds.rows)?;
 
     Ok(ImportResult {
-        meta,
+        meta: ds.meta.clone(),
         headers_mismatch: false,
         expected_headers: Vec::new(),
         incoming_headers: Vec::new(),
-        append_summary: None,
+        append_summary: if did_append {
+            Some(AppendSummary {
+                added: total_added,
+                updated: total_updated,
+                duplicates: total_duplicates,
+                total_rows: ds.rows.len(),
+            })
+        } else {
+            None
+        },
     })
 }
 
 #[tauri::command]
-pub fn import_file_from_path(
-    db: State<'_, Database>,
-    state: State<'_, MatcherState>,
+pub async fn import_files_from_paths(
+    db: State<'_, Arc<Database>>,
+    state: State<'_, Arc<MatcherState>>,
+    side: DatasetSide,
+    file_paths: Vec<String>,
+    append: bool,
+    append_id_col: Option<String>,
+) -> Result<ImportResult, AppError> {
+    let db_arc = db.inner().clone();
+    let state_arc = state.inner().clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut items = Vec::with_capacity(file_paths.len());
+        for raw_path in file_paths {
+            let path = PathBuf::from(&raw_path);
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let (headers, rows) = parse_spreadsheet_file_compact(&path)?;
+            items.push(BatchImportItem {
+                file_name,
+                headers,
+                rows,
+            });
+        }
+        apply_batch_import(&db_arc, &state_arc, side, items, append, append_id_col)
+    })
+    .await
+    .map_err(|e| AppError::Validation(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn import_file_from_path(
+    db: State<'_, Arc<Database>>,
+    state: State<'_, Arc<MatcherState>>,
     side: DatasetSide,
     file_path: String,
     append: bool,
     append_id_col: Option<String>,
 ) -> Result<ImportResult, AppError> {
-    let path = PathBuf::from(&file_path);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("unknown")
-        .to_string();
-    let (headers, rows) = parse_spreadsheet_file(&path)?;
-    process_imported_rows(
-        &db,
-        &state,
-        side,
-        ImportRequest {
-            file_name,
-            headers,
-            rows,
-            append,
-            append_id_col,
-        },
-    )
+    import_files_from_paths(db, state, side, vec![file_path], append, append_id_col).await
 }
 
 #[tauri::command]
-pub fn import_file_from_bytes(
-    db: State<'_, Database>,
-    state: State<'_, MatcherState>,
+pub async fn import_file_from_bytes(
+    db: State<'_, Arc<Database>>,
+    state: State<'_, Arc<MatcherState>>,
     side: DatasetSide,
     file_name: String,
     bytes: Vec<u8>,
     append: bool,
     append_id_col: Option<String>,
 ) -> Result<ImportResult, AppError> {
-    let (headers, rows) = parse_spreadsheet_bytes(&file_name, &bytes)?;
-    process_imported_rows(
-        &db,
-        &state,
-        side,
-        ImportRequest {
-            file_name,
-            headers,
-            rows,
+    let db_arc = db.inner().clone();
+    let state_arc = state.inner().clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let (headers, rows) = parse_spreadsheet_bytes_compact(&file_name, &bytes)?;
+        apply_batch_import(
+            &db_arc,
+            &state_arc,
+            side,
+            vec![BatchImportItem {
+                file_name,
+                headers,
+                rows,
+            }],
             append,
             append_id_col,
-        },
-    )
+        )
+    })
+    .await
+    .map_err(|e| AppError::Validation(e.to_string()))?
 }
 
 #[tauri::command]
-pub fn confirm_append_rows(
-    db: State<'_, Database>,
-    state: State<'_, MatcherState>,
+pub async fn confirm_append_rows(
+    db: State<'_, Arc<Database>>,
+    state: State<'_, Arc<MatcherState>>,
     append_id_col: Option<String>,
 ) -> Result<(DatasetSide, DatasetMeta, AppendSummary), AppError> {
-    let pending = {
-        let mut guard = state
-            .pending_upload
+    let db_arc = db.inner().clone();
+    let state_arc = state.inner().clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let pending = {
+            let mut guard = state_arc
+                .pending_upload
+                .lock()
+                .map_err(|_| AppError::Validation("Pending lock poisoned".into()))?;
+            guard
+                .take()
+                .ok_or_else(|| AppError::Validation("Tidak ada unggahan tertunda.".into()))?
+        };
+
+        ensure_dataset_loaded(&db_arc, &state_arc, pending.side)?;
+
+        let ds_mutex = get_dataset_mutex(&state_arc, pending.side);
+        let mut ds = ds_mutex
             .lock()
-            .map_err(|_| AppError::Validation("Pending lock poisoned".into()))?;
-        guard
-            .take()
-            .ok_or_else(|| AppError::Validation("Tidak ada unggahan tertunda.".into()))?
-    };
+            .map_err(|_| AppError::Validation("State lock poisoned".into()))?;
 
-    let ds_mutex = get_dataset_mutex(&state, pending.side);
-    let mut ds = ds_mutex
-        .lock()
-        .map_err(|_| AppError::Validation("State lock poisoned".into()))?;
-
-    let mut merged_headers = ds.meta.headers.clone();
-    let existing_set: HashSet<String> = merged_headers.iter().cloned().collect();
-    for h in pending.headers {
-        if !existing_set.contains(&h) {
-            merged_headers.push(h);
+        let mut merged_headers = ds.meta.headers.clone();
+        let existing_set: HashSet<String> = merged_headers.iter().cloned().collect();
+        for h in &pending.headers {
+            if !existing_set.contains(h) {
+                merged_headers.push(h.clone());
+            }
         }
-    }
 
-    let summary = merge_append_rows(&mut ds.rows, pending.rows, append_id_col.as_deref());
-    let mut file_list = ds.meta.file_list.clone();
-    if !file_list.contains(&pending.file_name) {
-        file_list.push(pending.file_name);
-    }
-    let merged_meta = DatasetMeta {
-        file_name: Some(file_list.join(", ")),
-        file_list,
-        headers: merged_headers,
-        row_count: ds.rows.len(),
-    };
+        let summary = merge_append_compact(
+            &mut ds.rows,
+            &merged_headers,
+            pending.rows,
+            &pending.headers,
+            append_id_col.as_deref(),
+        );
+        let mut file_list = ds.meta.file_list.clone();
+        if !file_list.contains(&pending.file_name) {
+            file_list.push(pending.file_name);
+        }
+        let merged_meta = DatasetMeta {
+            file_name: Some(file_list.join(", ")),
+            file_list,
+            headers: merged_headers,
+            row_count: ds.rows.len(),
+        };
 
-    let rebuilt = StoredDataset::from_rows(merged_meta.clone(), std::mem::take(&mut ds.rows));
-    *ds = rebuilt;
-    db.save_dataset(pending.side, &merged_meta, &ds.rows)?;
+        ds.meta = merged_meta.clone();
+        ds.invalidate_indexes();
+        db_arc.save_dataset_compact(pending.side, &merged_meta, &ds.rows)?;
 
-    Ok((pending.side, merged_meta, summary))
+        Ok((pending.side, merged_meta, summary))
+    })
+    .await
+    .map_err(|e| AppError::Validation(e.to_string()))?
 }
 
 #[tauri::command]
-pub fn cancel_pending_upload(state: State<'_, MatcherState>) -> Result<(), AppError> {
+pub fn cancel_pending_upload(state: State<'_, Arc<MatcherState>>) -> Result<(), AppError> {
     let mut guard = state
         .pending_upload
         .lock()
@@ -272,137 +379,188 @@ pub fn cancel_pending_upload(state: State<'_, MatcherState>) -> Result<(), AppEr
 }
 
 #[tauri::command]
-pub fn swap_datasets(
-    db: State<'_, Database>,
-    state: State<'_, MatcherState>,
+pub async fn swap_datasets(
+    db: State<'_, Arc<Database>>,
+    state: State<'_, Arc<MatcherState>>,
 ) -> Result<(DatasetMeta, DatasetMeta), AppError> {
-    db.swap_datasets()?;
+    let db_arc = db.inner().clone();
+    let state_arc = state.inner().clone();
 
-    let mut p = state
-        .primary
-        .lock()
-        .map_err(|_| AppError::Validation("Primary lock poisoned".into()))?;
-    let mut s = state
-        .secondary
-        .lock()
-        .map_err(|_| AppError::Validation("Secondary lock poisoned".into()))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        db_arc.swap_datasets()?;
 
-    std::mem::swap(&mut *p, &mut *s);
-    Ok((p.meta.clone(), s.meta.clone()))
+        let mut p = state_arc
+            .primary
+            .lock()
+            .map_err(|_| AppError::Validation("Primary lock poisoned".into()))?;
+        let mut s = state_arc
+            .secondary
+            .lock()
+            .map_err(|_| AppError::Validation("Secondary lock poisoned".into()))?;
+
+        std::mem::swap(&mut *p, &mut *s);
+        Ok((p.meta.clone(), s.meta.clone()))
+    })
+    .await
+    .map_err(|e| AppError::Validation(e.to_string()))?
 }
 
 #[tauri::command]
-pub fn reset_all_data(
-    db: State<'_, Database>,
-    state: State<'_, MatcherState>,
+pub async fn reset_all_data(
+    db: State<'_, Arc<Database>>,
+    state: State<'_, Arc<MatcherState>>,
 ) -> Result<(), AppError> {
-    db.clear_all_datasets()?;
-    db.clear_settings()?;
+    let db_arc = db.inner().clone();
+    let state_arc = state.inner().clone();
 
-    if let Ok(mut p) = state.primary.lock() {
-        p.clear();
-    }
-    if let Ok(mut s) = state.secondary.lock() {
-        s.clear();
-    }
-    if let Ok(mut pending) = state.pending_upload.lock() {
-        *pending = None;
-    }
-    Ok(())
+    tauri::async_runtime::spawn_blocking(move || {
+        db_arc.clear_all_datasets()?;
+        db_arc.clear_settings()?;
+
+        if let Ok(mut p) = state_arc.primary.lock() {
+            p.clear();
+        }
+        if let Ok(mut s) = state_arc.secondary.lock() {
+            s.clear();
+        }
+        if let Ok(mut pending) = state_arc.pending_upload.lock() {
+            *pending = None;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| AppError::Validation(e.to_string()))?
 }
 
 #[tauri::command]
-pub fn query_dataset(
-    state: State<'_, MatcherState>,
+pub async fn query_dataset(
+    db: State<'_, Arc<Database>>,
+    state: State<'_, Arc<MatcherState>>,
     side: DatasetSide,
     criteria: HashMap<String, SearchCriterion>,
     include_empty_rows: bool,
 ) -> Result<Vec<Row>, AppError> {
-    let ds_mutex = get_dataset_mutex(&state, side);
-    let mut ds = ds_mutex
-        .lock()
-        .map_err(|_| AppError::Validation("State lock poisoned".into()))?;
-    Ok(run_query(&mut ds, &criteria, include_empty_rows))
+    let db_arc = db.inner().clone();
+    let state_arc = state.inner().clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        ensure_dataset_loaded(&db_arc, &state_arc, side)?;
+        let ds_mutex = get_dataset_mutex(&state_arc, side);
+        let mut ds = ds_mutex
+            .lock()
+            .map_err(|_| AppError::Validation("State lock poisoned".into()))?;
+        Ok(run_query(&mut ds, &criteria, include_empty_rows))
+    })
+    .await
+    .map_err(|e| AppError::Validation(e.to_string()))?
 }
 
 #[tauri::command]
-pub fn get_dataset_rows(
-    state: State<'_, MatcherState>,
+pub async fn get_dataset_rows(
+    db: State<'_, Arc<Database>>,
+    state: State<'_, Arc<MatcherState>>,
     side: DatasetSide,
     offset: Option<usize>,
     limit: Option<usize>,
 ) -> Result<Vec<Row>, AppError> {
-    let ds_mutex = get_dataset_mutex(&state, side);
-    let ds = ds_mutex
-        .lock()
-        .map_err(|_| AppError::Validation("State lock poisoned".into()))?;
+    let db_arc = db.inner().clone();
+    let state_arc = state.inner().clone();
 
-    let start = offset.unwrap_or(0).min(ds.rows.len());
-    let end = match limit {
-        Some(l) => (start.saturating_add(l)).min(ds.rows.len()),
-        None => ds.rows.len(),
-    };
-    Ok(ds.rows[start..end].to_vec())
+    tauri::async_runtime::spawn_blocking(move || {
+        ensure_dataset_loaded(&db_arc, &state_arc, side)?;
+        let ds_mutex = get_dataset_mutex(&state_arc, side);
+        let ds = ds_mutex
+            .lock()
+            .map_err(|_| AppError::Validation("State lock poisoned".into()))?;
+
+        let start = offset.unwrap_or(0).min(ds.rows.len());
+        let end = match limit {
+            Some(l) => start.saturating_add(l).min(ds.rows.len()),
+            None => ds.rows.len(),
+        };
+        Ok(ds.rows[start..end]
+            .iter()
+            .map(|r| compact_row_to_map(&ds.meta.headers, r))
+            .collect())
+    })
+    .await
+    .map_err(|e| AppError::Validation(e.to_string()))?
 }
 
 #[tauri::command]
-pub fn convert_scientific_notation(
-    db: State<'_, Database>,
-    state: State<'_, MatcherState>,
+pub async fn convert_scientific_notation(
+    db: State<'_, Arc<Database>>,
+    state: State<'_, Arc<MatcherState>>,
     side: DatasetSide,
     columns: Vec<String>,
 ) -> Result<ScientificConvertResult, AppError> {
-    let ds_mutex = get_dataset_mutex(&state, side);
-    let mut ds = ds_mutex
-        .lock()
-        .map_err(|_| AppError::Validation("State lock poisoned".into()))?;
+    let db_arc = db.inner().clone();
+    let state_arc = state.inner().clone();
 
-    let mut converted_cells = 0usize;
-    let mut updated_rows = 0usize;
+    tauri::async_runtime::spawn_blocking(move || {
+        ensure_dataset_loaded(&db_arc, &state_arc, side)?;
+        let ds_mutex = get_dataset_mutex(&state_arc, side);
+        let mut ds = ds_mutex
+            .lock()
+            .map_err(|_| AppError::Validation("State lock poisoned".into()))?;
 
-    for row in &mut ds.rows {
-        let mut row_changed = false;
-        for col in &columns {
-            if let Some(val) = row.get_mut(col) {
-                let next_val = scientific_to_full(val);
-                if &next_val != val {
-                    *val = next_val;
-                    converted_cells += 1;
-                    row_changed = true;
+        let col_indices: Vec<usize> = columns
+            .iter()
+            .filter_map(|c| ds.col_index.get(c).copied())
+            .collect();
+
+        let mut converted_cells = 0usize;
+        let mut updated_rows = 0usize;
+
+        for row in &mut ds.rows {
+            let mut row_changed = false;
+            for &col_idx in &col_indices {
+                if let Some(val) = row.get_mut(col_idx) {
+                    let next_val = scientific_to_full(val);
+                    if &next_val != val {
+                        *val = next_val;
+                        converted_cells += 1;
+                        row_changed = true;
+                    }
                 }
             }
+            if row_changed {
+                updated_rows += 1;
+            }
         }
-        if row_changed {
-            updated_rows += 1;
+
+        if converted_cells > 0 {
+            ds.invalidate_indexes();
+            let meta = ds.meta.clone();
+            db_arc.save_dataset_compact(side, &meta, &ds.rows)?;
         }
-    }
 
-    if converted_cells > 0 {
-        let meta = ds.meta.clone();
-        let rebuilt = StoredDataset::from_rows(meta.clone(), std::mem::take(&mut ds.rows));
-        *ds = rebuilt;
-        db.save_dataset(side, &meta, &ds.rows)?;
-    }
-
-    Ok(ScientificConvertResult {
-        converted_cells,
-        updated_rows,
+        Ok(ScientificConvertResult {
+            converted_cells,
+            updated_rows,
+        })
     })
+    .await
+    .map_err(|e| AppError::Validation(e.to_string()))?
 }
 
 #[tauri::command]
-pub fn export_excel_file(
+pub async fn export_excel_file(
     file_path: String,
     sheet_name: String,
     headers: Vec<String>,
     rows: Vec<Row>,
 ) -> Result<(), AppError> {
-    export_to_excel(&PathBuf::from(file_path), &sheet_name, &headers, &rows)
+    tauri::async_runtime::spawn_blocking(move || {
+        export_to_excel(&PathBuf::from(file_path), &sheet_name, &headers, &rows)
+    })
+    .await
+    .map_err(|e| AppError::Validation(e.to_string()))?
 }
 
 #[tauri::command]
 pub fn save_template(
-    db: State<'_, Database>,
+    db: State<'_, Arc<Database>>,
     side: DatasetSide,
     template: DisplayTemplate,
 ) -> Result<Vec<DisplayTemplate>, AppError> {
@@ -412,7 +570,7 @@ pub fn save_template(
 
 #[tauri::command]
 pub fn delete_template(
-    db: State<'_, Database>,
+    db: State<'_, Arc<Database>>,
     side: DatasetSide,
     name: String,
 ) -> Result<Vec<DisplayTemplate>, AppError> {
@@ -422,53 +580,85 @@ pub fn delete_template(
 
 #[tauri::command]
 pub fn save_ui_settings(
-    db: State<'_, Database>,
+    db: State<'_, Arc<Database>>,
     settings: HashMap<String, Value>,
 ) -> Result<(), AppError> {
     db.save_settings(&settings)
 }
 
 #[tauri::command]
-pub fn export_backup_file(db: State<'_, Database>, file_path: String) -> Result<(), AppError> {
-    db.export_backup_to_path(&PathBuf::from(file_path))
+pub async fn export_backup_file(
+    db: State<'_, Arc<Database>>,
+    file_path: String,
+) -> Result<(), AppError> {
+    let db_arc = db.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        db_arc.export_backup_to_path(&PathBuf::from(file_path))
+    })
+    .await
+    .map_err(|e| AppError::Validation(e.to_string()))?
 }
 
 #[tauri::command]
-pub fn import_backup_file(
-    db: State<'_, Database>,
-    state: State<'_, MatcherState>,
+pub async fn import_backup_file(
+    db: State<'_, Arc<Database>>,
+    state: State<'_, Arc<MatcherState>>,
     file_path: String,
 ) -> Result<InitialStatePayload, AppError> {
-    let payload = db.import_backup_from_path(&PathBuf::from(file_path))?;
+    let db_arc = db.inner().clone();
+    let state_arc = state.inner().clone();
 
-    {
-        let mut p = state
-            .primary
-            .lock()
-            .map_err(|_| AppError::Validation("Primary lock poisoned".into()))?;
-        if let Some(ref p_data) = payload.primary {
-            *p = StoredDataset::from_rows(p_data.meta.clone(), p_data.rows.clone());
-        } else {
-            p.clear();
+    tauri::async_runtime::spawn_blocking(move || {
+        let payload = db_arc.import_backup_from_path(&PathBuf::from(file_path))?;
+
+        {
+            let mut p = state_arc
+                .primary
+                .lock()
+                .map_err(|_| AppError::Validation("Primary lock poisoned".into()))?;
+            if let Some(ref p_data) = payload.primary {
+                let compact = p_data
+                    .rows
+                    .iter()
+                    .map(|r| map_to_compact_row(&p_data.meta.headers, r))
+                    .collect();
+                *p = StoredDataset::from_compact(p_data.meta.clone(), compact);
+            } else {
+                p.clear();
+            }
         }
-    }
 
-    {
-        let mut s = state
-            .secondary
-            .lock()
-            .map_err(|_| AppError::Validation("Secondary lock poisoned".into()))?;
-        if let Some(ref s_data) = payload.secondary {
-            *s = StoredDataset::from_rows(s_data.meta.clone(), s_data.rows.clone());
-        } else {
-            s.clear();
+        {
+            let mut s = state_arc
+                .secondary
+                .lock()
+                .map_err(|_| AppError::Validation("Secondary lock poisoned".into()))?;
+            if let Some(ref s_data) = payload.secondary {
+                let compact = s_data
+                    .rows
+                    .iter()
+                    .map(|r| map_to_compact_row(&s_data.meta.headers, r))
+                    .collect();
+                *s = StoredDataset::from_compact(s_data.meta.clone(), compact);
+            } else {
+                s.clear();
+            }
         }
-    }
 
-    load_initial_state(db, state)
+        Ok(InitialStatePayload {
+            primary: db_arc.load_dataset_meta(DatasetSide::Primary)?,
+            secondary: db_arc.load_dataset_meta(DatasetSide::Secondary)?,
+            primary_templates: db_arc.list_templates(DatasetSide::Primary)?,
+            secondary_templates: db_arc.list_templates(DatasetSide::Secondary)?,
+            settings: db_arc.load_settings()?,
+            db_size_bytes: db_arc.db_size_bytes(),
+        })
+    })
+    .await
+    .map_err(|e| AppError::Validation(e.to_string()))?
 }
 
 #[tauri::command]
-pub fn get_storage_stats(db: State<'_, Database>) -> Result<u64, AppError> {
+pub fn get_storage_stats(db: State<'_, Arc<Database>>) -> Result<u64, AppError> {
     Ok(db.db_size_bytes())
 }

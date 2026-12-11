@@ -1,5 +1,5 @@
 use crate::error::AppError;
-use crate::models::Row;
+use crate::models::{CompactRow, Row};
 use calamine::{open_workbook_auto, open_workbook_auto_from_rs, Data, Reader};
 use rust_xlsxwriter::Workbook;
 use serde_json::{Number, Value};
@@ -38,13 +38,14 @@ fn calamine_cell_to_json(cell: &Data) -> Value {
     }
 }
 
-fn range_to_rows(range: &calamine::Range<Data>) -> (Vec<String>, Vec<Row>) {
+fn range_to_compact_rows(range: &calamine::Range<Data>) -> (Vec<String>, Vec<CompactRow>) {
     let mut rows_iter = range.rows();
     let Some(header_cells) = rows_iter.next() else {
         return (Vec::new(), Vec::new());
     };
 
-    let mut headers = Vec::with_capacity(header_cells.len());
+    let col_count = header_cells.len();
+    let mut headers = Vec::with_capacity(col_count);
     for (idx, cell) in header_cells.iter().enumerate() {
         let raw = match calamine_cell_to_json(cell) {
             Value::String(s) => s.trim().to_string(),
@@ -57,11 +58,11 @@ fn range_to_rows(range: &calamine::Range<Data>) -> (Vec<String>, Vec<Row>) {
         }
     }
 
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity(range.height().saturating_sub(1));
     for data_row in rows_iter {
-        let mut row_map = Row::new();
+        let mut row_vals = Vec::with_capacity(col_count);
         let mut has_any_value = false;
-        for (idx, header) in headers.iter().enumerate() {
+        for idx in 0..col_count {
             let val = data_row
                 .get(idx)
                 .map(calamine_cell_to_json)
@@ -69,17 +70,19 @@ fn range_to_rows(range: &calamine::Range<Data>) -> (Vec<String>, Vec<Row>) {
             if !matches!(&val, Value::String(s) if s.is_empty()) && !val.is_null() {
                 has_any_value = true;
             }
-            row_map.insert(header.clone(), val);
+            row_vals.push(val);
         }
         if has_any_value {
-            rows.push(row_map);
+            rows.push(row_vals);
         }
     }
 
     (headers, rows)
 }
 
-fn parse_csv_reader<R: std::io::Read>(reader: R) -> Result<(Vec<String>, Vec<Row>), AppError> {
+fn parse_csv_reader_compact<R: std::io::Read>(
+    reader: R,
+) -> Result<(Vec<String>, Vec<CompactRow>), AppError> {
     let mut rdr = csv::ReaderBuilder::new()
         .flexible(true)
         .from_reader(reader);
@@ -98,27 +101,28 @@ fn parse_csv_reader<R: std::io::Read>(reader: R) -> Result<(Vec<String>, Vec<Row
         })
         .collect();
 
+    let col_count = headers.len();
     let mut rows = Vec::new();
     for result in rdr.records() {
         let record = result?;
-        let mut row_map = Row::new();
+        let mut row_vals = Vec::with_capacity(col_count);
         let mut has_any = false;
-        for (idx, header) in headers.iter().enumerate() {
+        for idx in 0..col_count {
             let raw = record.get(idx).unwrap_or("").trim().to_string();
             if !raw.is_empty() {
                 has_any = true;
             }
-            row_map.insert(header.clone(), Value::String(raw));
+            row_vals.push(Value::String(raw));
         }
         if has_any {
-            rows.push(row_map);
+            rows.push(row_vals);
         }
     }
 
     Ok((headers, rows))
 }
 
-pub fn parse_spreadsheet_file(path: &Path) -> Result<(Vec<String>, Vec<Row>), AppError> {
+pub fn parse_spreadsheet_file_compact(path: &Path) -> Result<(Vec<String>, Vec<CompactRow>), AppError> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -127,7 +131,7 @@ pub fn parse_spreadsheet_file(path: &Path) -> Result<(Vec<String>, Vec<Row>), Ap
 
     if ext == "csv" {
         let file = std::fs::File::open(path)?;
-        return parse_csv_reader(file);
+        return parse_csv_reader_compact(file);
     }
 
     let mut workbook = open_workbook_auto(path)?;
@@ -138,13 +142,13 @@ pub fn parse_spreadsheet_file(path: &Path) -> Result<(Vec<String>, Vec<Row>), Ap
         .clone();
 
     let range = workbook.worksheet_range(&first_sheet)?;
-    Ok(range_to_rows(&range))
+    Ok(range_to_compact_rows(&range))
 }
 
-pub fn parse_spreadsheet_bytes(
+pub fn parse_spreadsheet_bytes_compact(
     file_name: &str,
     bytes: &[u8],
-) -> Result<(Vec<String>, Vec<Row>), AppError> {
+) -> Result<(Vec<String>, Vec<CompactRow>), AppError> {
     let ext = Path::new(file_name)
         .extension()
         .and_then(|e| e.to_str())
@@ -152,7 +156,7 @@ pub fn parse_spreadsheet_bytes(
         .unwrap_or_default();
 
     if ext == "csv" {
-        return parse_csv_reader(Cursor::new(bytes));
+        return parse_csv_reader_compact(Cursor::new(bytes));
     }
 
     let mut workbook = open_workbook_auto_from_rs(Cursor::new(bytes))?;
@@ -163,7 +167,7 @@ pub fn parse_spreadsheet_bytes(
         .clone();
 
     let range = workbook.worksheet_range(&first_sheet)?;
-    Ok(range_to_rows(&range))
+    Ok(range_to_compact_rows(&range))
 }
 
 pub fn export_to_excel(
@@ -311,12 +315,12 @@ mod tests {
         row.insert("Amount".into(), json!(50000));
 
         export_to_excel(&xlsx_path, "Results", &headers, &[row]).expect("export");
-        let (parsed_headers, parsed_rows) = parse_spreadsheet_file(&xlsx_path).expect("parse");
+        let (parsed_headers, parsed_rows) = parse_spreadsheet_file_compact(&xlsx_path).expect("parse");
 
         assert_eq!(parsed_headers, headers);
         assert_eq!(parsed_rows.len(), 1);
-        assert_eq!(parsed_rows[0].get("RefNo"), Some(&json!("TRX-001")));
-        assert_eq!(parsed_rows[0].get("Amount"), Some(&json!(50000)));
+        assert_eq!(parsed_rows[0][0], json!("TRX-001"));
+        assert_eq!(parsed_rows[0][1], json!(50000));
 
         let _ = std::fs::remove_dir_all(tmp_dir);
     }
