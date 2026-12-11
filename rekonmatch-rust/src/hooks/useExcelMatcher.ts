@@ -15,19 +15,20 @@ export interface SearchCriterion {
 }
 
 export interface DisplayTemplate {
-  name: string;
-  columns: string[];
-  columnTypes?: Record<string, ColumnType>;
-  columnColors?: Record<string, string>;
+  displayColumns: string[];
+  columnTypes: Record<string, ColumnType>;
+  columnColors: Record<string, string>;
 }
 
 export interface UploadProgress {
+  fileType: 'primary' | 'secondary';
   stage: string;
   percent: number;
   detail: string;
 }
 
 export interface BackupProgress {
+  mode: 'export' | 'import';
   stage: string;
   percent: number;
   detail: string;
@@ -37,6 +38,13 @@ export interface SwapProgress {
   stage: string;
   percent: number;
   detail: string;
+}
+
+interface RustDisplayTemplate {
+  name: string;
+  columns: string[];
+  columnTypes?: Record<string, ColumnType>;
+  columnColors?: Record<string, string>;
 }
 
 interface DatasetMeta {
@@ -64,8 +72,8 @@ interface ImportResult {
 interface InitialStatePayload {
   primary: DatasetMeta;
   secondary: DatasetMeta;
-  primaryTemplates: DisplayTemplate[];
-  secondaryTemplates: DisplayTemplate[];
+  primaryTemplates: RustDisplayTemplate[];
+  secondaryTemplates: RustDisplayTemplate[];
   settings: Record<string, any>;
   dbSizeBytes: number;
 }
@@ -73,6 +81,26 @@ interface InitialStatePayload {
 interface ScientificConvertResult {
   convertedCells: number;
   updatedRows: number;
+}
+
+function toTemplateRecord(list: RustDisplayTemplate[] | undefined): Record<string, DisplayTemplate> {
+  const out: Record<string, DisplayTemplate> = {};
+  if (!Array.isArray(list)) return out;
+  for (const item of list) {
+    out[item.name] = {
+      displayColumns: item.columns || [],
+      columnTypes: (item.columnTypes || {}) as Record<string, ColumnType>,
+      columnColors: item.columnColors || {},
+    };
+  }
+  return out;
+}
+
+function toStorageEstimate(sizeBytes: number) {
+  const usageMB = Number((sizeBytes / (1024 * 1024)).toFixed(2));
+  const quotaMB = 10240; // 10 GB virtual display quota for local SQLite
+  const percent = Math.min(100, Number(((usageMB / quotaMB) * 100).toFixed(2)));
+  return { usageMB, quotaMB, percent, isPersisted: true };
 }
 
 export function excelSerialDateToJSDate(serial: number): Date {
@@ -169,16 +197,16 @@ export const useExcelMatcher = () => {
   const [activeTab, setActiveTab] = useState<'primary' | 'secondary'>('primary');
 
   const [primaryDataHeaders, setPrimaryDataHeaders] = useState<string[]>([]);
-  const [primaryFileName, setPrimaryFileName] = useState<string | null>(null);
+  const [primaryFileName, setPrimaryFileName] = useState<string>('');
   const [primaryFileList, setPrimaryFileList] = useState<string[]>([]);
   const [primaryRowCount, setPrimaryRowCount] = useState<number>(0);
 
   const [secondaryDataHeaders, setSecondaryDataHeaders] = useState<string[]>([]);
-  const [secondaryFileName, setSecondaryFileName] = useState<string | null>(null);
+  const [secondaryFileName, setSecondaryFileName] = useState<string>('');
   const [secondaryFileList, setSecondaryFileList] = useState<string[]>([]);
   const [secondaryRowCount, setSecondaryRowCount] = useState<number>(0);
 
-  const [isLoadingFile, setIsLoadingFile] = useState<'primary' | 'secondary' | null>(null);
+  const [isLoadingFile, setIsLoadingFile] = useState<'primary' | 'secondary' | false>(false);
   const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null);
   const [backupProgress, setBackupProgress] = useState<BackupProgress | null>(null);
   const [swapProgress, setSwapProgress] = useState<SwapProgress | null>(null);
@@ -194,8 +222,8 @@ export const useExcelMatcher = () => {
   const [primaryAppendIdColumn, setPrimaryAppendIdColumn] = useState<string>('');
   const [secondaryAppendIdColumn, setSecondaryAppendIdColumn] = useState<string>('');
 
-  const [searchColumns, setSearchColumns] = useState<string[]>([]);
-  const [secondarySearchColumns, setSecondarySearchColumns] = useState<string[]>([]);
+  const [searchColumns, setSearchColumns] = useState<Set<string>>(new Set());
+  const [secondarySearchColumns, setSecondarySearchColumns] = useState<Set<string>>(new Set());
   const [primaryDisplayColumns, setPrimaryDisplayColumns] = useState<string[]>([]);
   const [secondaryDisplayColumns, setSecondaryDisplayColumns] = useState<string[]>([]);
 
@@ -205,8 +233,8 @@ export const useExcelMatcher = () => {
   const [columnTypes, setColumnTypes] = useState<Record<string, ColumnType>>({});
   const [columnColors, setColumnColors] = useState<Record<string, string>>({});
 
-  const [primaryDisplayTemplates, setPrimaryDisplayTemplates] = useState<DisplayTemplate[]>([]);
-  const [secondaryDisplayTemplates, setSecondaryDisplayTemplates] = useState<DisplayTemplate[]>([]);
+  const [primaryDisplayTemplates, setPrimaryDisplayTemplates] = useState<Record<string, DisplayTemplate>>({});
+  const [secondaryDisplayTemplates, setSecondaryDisplayTemplates] = useState<Record<string, DisplayTemplate>>({});
   const [newPrimaryTemplateName, setNewPrimaryTemplateName] = useState<string>('');
   const [newSecondaryTemplateName, setNewSecondaryTemplateName] = useState<string>('');
 
@@ -217,39 +245,43 @@ export const useExcelMatcher = () => {
 
   const [currentTheme, setCurrentTheme] = useState<string>('dark');
   const [selectedPrimaryRow, setSelectedPrimaryRow] = useState<Row | null>(null);
-  const [currentLookupValue, setCurrentLookupValue] = useState<string | null>(null);
+  const [currentLookupValue, setCurrentLookupValue] = useState<string | number>('');
   const [isSecondarySheetOpen, setIsSecondarySheetOpen] = useState<boolean>(false);
   const [isPrimarySheetOpen, setIsPrimarySheetOpen] = useState<boolean>(false);
-  const [primaryResults, setPrimaryResults] = useState<Row[] | null>(null);
-  const [secondaryResults, setSecondaryResults] = useState<Row[] | null>(null);
+  const [primaryResults, setPrimaryResults] = useState<Row[]>([]);
+  const [secondaryResults, setSecondaryResults] = useState<Row[]>([]);
 
   const [isConvertDialogOpen, setIsConvertDialogOpen] = useState<boolean>(false);
-  const [columnsToConvert, setColumnsToConvert] = useState<string[]>([]);
+  const [columnsToConvert, setColumnsToConvert] = useState<Set<string>>(new Set());
   const [fileTypeToConvert, setFileTypeToConvert] = useState<'primary' | 'secondary'>('primary');
 
   const [isValidationDialogOpen, setIsValidationDialogOpen] = useState<boolean>(false);
   const [validationMismatchInfo, setValidationMismatchInfo] = useState<{
-    expected: string[];
-    actual: string[];
-    fileName: string;
-    fileType: 'primary' | 'secondary';
+    missing: string[];
+    added: string[];
   } | null>(null);
+  const [pendingUploadSide, setPendingUploadSide] = useState<'primary' | 'secondary' | null>(null);
 
-  const [storageEstimate, setStorageEstimate] = useState<{ usage: number; quota: number } | null>(null);
+  const [storageEstimate, setStorageEstimate] = useState<{
+    usageMB: number;
+    quotaMB: number;
+    percent: number;
+    isPersisted?: boolean;
+  } | null>(null);
 
   const applyInitialPayload = useCallback((payload: InitialStatePayload) => {
     setPrimaryDataHeaders(payload.primary.headers);
-    setPrimaryFileName(payload.primary.fileName);
+    setPrimaryFileName(payload.primary.fileName || '');
     setPrimaryFileList(payload.primary.fileList);
     setPrimaryRowCount(payload.primary.rowCount);
 
     setSecondaryDataHeaders(payload.secondary.headers);
-    setSecondaryFileName(payload.secondary.fileName);
+    setSecondaryFileName(payload.secondary.fileName || '');
     setSecondaryFileList(payload.secondary.fileList);
     setSecondaryRowCount(payload.secondary.rowCount);
 
-    setPrimaryDisplayTemplates(payload.primaryTemplates || []);
-    setSecondaryDisplayTemplates(payload.secondaryTemplates || []);
+    setPrimaryDisplayTemplates(toTemplateRecord(payload.primaryTemplates));
+    setSecondaryDisplayTemplates(toTemplateRecord(payload.secondaryTemplates));
 
     const s = payload.settings || {};
     if (Array.isArray(s.primaryDisplayColumns)) setPrimaryDisplayColumns(s.primaryDisplayColumns);
@@ -258,8 +290,8 @@ export const useExcelMatcher = () => {
     if (Array.isArray(s.secondaryDisplayColumns)) setSecondaryDisplayColumns(s.secondaryDisplayColumns);
     else setSecondaryDisplayColumns(payload.secondary.headers);
 
-    if (Array.isArray(s.searchColumns)) setSearchColumns(s.searchColumns);
-    if (Array.isArray(s.secondarySearchColumns)) setSecondarySearchColumns(s.secondarySearchColumns);
+    if (Array.isArray(s.searchColumns)) setSearchColumns(new Set(s.searchColumns));
+    if (Array.isArray(s.secondarySearchColumns)) setSecondarySearchColumns(new Set(s.secondarySearchColumns));
     if (typeof s.primaryLinkColumn === 'string') setPrimaryLinkColumn(s.primaryLinkColumn);
     if (typeof s.secondaryLinkColumn === 'string') setSecondaryLinkColumn(s.secondaryLinkColumn);
     if (typeof s.primaryAppendIdColumn === 'string') setPrimaryAppendIdColumn(s.primaryAppendIdColumn);
@@ -268,14 +300,14 @@ export const useExcelMatcher = () => {
     if (s.columnColors && typeof s.columnColors === 'object') setColumnColors(s.columnColors);
     if (typeof s.includeEmptyRowsInResults === 'boolean') setIncludeEmptyRowsInResults(s.includeEmptyRowsInResults);
 
-    setStorageEstimate({ usage: payload.dbSizeBytes || 0, quota: 1024 * 1024 * 1024 * 10 });
+    setStorageEstimate(toStorageEstimate(payload.dbSizeBytes || 0));
     setAppState(payload.primary.headers.length > 0 || payload.secondary.headers.length > 0 ? 'loaded' : 'initial');
   }, []);
 
   const updateStorageEstimate = useCallback(async () => {
     try {
       const sizeBytes = await invoke<number>('get_storage_stats');
-      setStorageEstimate({ usage: sizeBytes, quota: 1024 * 1024 * 1024 * 10 });
+      setStorageEstimate(toStorageEstimate(sizeBytes));
     } catch {
       // ignore in non-tauri preview
     }
@@ -318,8 +350,8 @@ export const useExcelMatcher = () => {
         settings: {
           primaryDisplayColumns,
           secondaryDisplayColumns,
-          searchColumns,
-          secondarySearchColumns,
+          searchColumns: Array.from(searchColumns),
+          secondarySearchColumns: Array.from(secondarySearchColumns),
           primaryLinkColumn,
           secondaryLinkColumn,
           primaryAppendIdColumn,
@@ -354,11 +386,11 @@ export const useExcelMatcher = () => {
       return;
     }
     const activeCriteria: Record<string, SearchCriterion> = {};
-    for (const col of searchColumns) {
+    searchColumns.forEach((col) => {
       if (searchCriteria[col]?.value?.trim()) {
         activeCriteria[col] = searchCriteria[col];
       }
-    }
+    });
     if (Object.keys(activeCriteria).length === 0) {
       setFilteredResults(null);
       return;
@@ -390,11 +422,11 @@ export const useExcelMatcher = () => {
       return;
     }
     const activeCriteria: Record<string, SearchCriterion> = {};
-    for (const col of secondarySearchColumns) {
+    secondarySearchColumns.forEach((col) => {
       if (secondarySearchCriteria[col]?.value?.trim()) {
         activeCriteria[col] = secondarySearchCriteria[col];
       }
-    }
+    });
     if (Object.keys(activeCriteria).length === 0) {
       setSecondaryFilteredResults(null);
       return;
@@ -420,37 +452,35 @@ export const useExcelMatcher = () => {
   }, [secondarySearchCriteria, secondarySearchColumns, secondaryDataHeaders, includeEmptyRowsInResults, toast]);
 
   const applyImportResult = useCallback(
-    (side: 'primary' | 'secondary', res: ImportResult, fileName: string, append: boolean) => {
+    (side: 'primary' | 'secondary', res: ImportResult, append: boolean) => {
       if (res.headersMismatch) {
-        setValidationMismatchInfo({
-          expected: res.expectedHeaders,
-          actual: res.incomingHeaders,
-          fileName,
-          fileType: side,
-        });
+        const missing = res.expectedHeaders.filter((h) => !res.incomingHeaders.includes(h));
+        const added = res.incomingHeaders.filter((h) => !res.expectedHeaders.includes(h));
+        setValidationMismatchInfo({ missing, added });
+        setPendingUploadSide(side);
         setIsValidationDialogOpen(true);
         return;
       }
 
       if (side === 'primary') {
         setPrimaryDataHeaders(res.meta.headers);
-        setPrimaryFileName(res.meta.fileName);
+        setPrimaryFileName(res.meta.fileName || '');
         setPrimaryFileList(res.meta.fileList);
         setPrimaryRowCount(res.meta.rowCount);
         if (!append) {
           setPrimaryDisplayColumns(res.meta.headers);
-          setSearchColumns([]);
+          setSearchColumns(new Set());
           setSearchCriteria({});
           setFilteredResults(null);
         }
       } else {
         setSecondaryDataHeaders(res.meta.headers);
-        setSecondaryFileName(res.meta.fileName);
+        setSecondaryFileName(res.meta.fileName || '');
         setSecondaryFileList(res.meta.fileList);
         setSecondaryRowCount(res.meta.rowCount);
         if (!append) {
           setSecondaryDisplayColumns(res.meta.headers);
-          setSecondarySearchColumns([]);
+          setSecondarySearchColumns(new Set());
           setSecondarySearchCriteria({});
           setSecondaryFilteredResults(null);
         }
@@ -489,6 +519,7 @@ export const useExcelMatcher = () => {
 
         setIsLoadingFile(fileType);
         setUploadProgress({
+          fileType,
           stage: 'Membaca & Mengindeks di Rust...',
           percent: 55,
           detail: fileName,
@@ -501,12 +532,12 @@ export const useExcelMatcher = () => {
           appendIdCol: appendIdCol || null,
         });
 
-        setUploadProgress({ stage: 'Selesai', percent: 100, detail: fileName });
-        applyImportResult(fileType, res, fileName, append);
+        setUploadProgress({ fileType, stage: 'Selesai', percent: 100, detail: fileName });
+        applyImportResult(fileType, res, append);
       } catch (err: any) {
         toast({ title: 'Gagal membaca file', description: String(err), variant: 'destructive' });
       } finally {
-        setIsLoadingFile(null);
+        setIsLoadingFile(false);
         setUploadProgress(null);
       }
     },
@@ -525,7 +556,7 @@ export const useExcelMatcher = () => {
       const appendIdCol = fileType === 'primary' ? primaryAppendIdColumn : secondaryAppendIdColumn;
 
       setIsLoadingFile(fileType);
-      setUploadProgress({ stage: 'Mengirim ke Engine Rust...', percent: 45, detail: file.name });
+      setUploadProgress({ fileType, stage: 'Mengirim ke Engine Rust...', percent: 45, detail: file.name });
 
       try {
         const buffer = await file.arrayBuffer();
@@ -537,11 +568,11 @@ export const useExcelMatcher = () => {
           append: isAppend,
           appendIdCol: appendIdCol || null,
         });
-        applyImportResult(fileType, res, file.name, isAppend);
+        applyImportResult(fileType, res, isAppend);
       } catch (err: any) {
         toast({ title: 'Gagal memproses file', description: String(err), variant: 'destructive' });
       } finally {
-        setIsLoadingFile(null);
+        setIsLoadingFile(false);
         setUploadProgress(null);
       }
     },
@@ -549,8 +580,8 @@ export const useExcelMatcher = () => {
   );
 
   const handleConfirmUpload = useCallback(async () => {
-    if (!validationMismatchInfo) return;
-    const { fileType } = validationMismatchInfo;
+    if (!pendingUploadSide) return;
+    const fileType = pendingUploadSide;
     const appendIdCol = fileType === 'primary' ? primaryAppendIdColumn : secondaryAppendIdColumn;
     setIsValidationDialogOpen(false);
     setIsLoadingFile(fileType);
@@ -561,12 +592,12 @@ export const useExcelMatcher = () => {
       );
       if (side === 'primary') {
         setPrimaryDataHeaders(meta.headers);
-        setPrimaryFileName(meta.fileName);
+        setPrimaryFileName(meta.fileName || '');
         setPrimaryFileList(meta.fileList);
         setPrimaryRowCount(meta.rowCount);
       } else {
         setSecondaryDataHeaders(meta.headers);
-        setSecondaryFileName(meta.fileName);
+        setSecondaryFileName(meta.fileName || '');
         setSecondaryFileList(meta.fileList);
         setSecondaryRowCount(meta.rowCount);
       }
@@ -579,13 +610,15 @@ export const useExcelMatcher = () => {
       toast({ title: 'Gagal menggabungkan data', description: String(err), variant: 'destructive' });
     } finally {
       setValidationMismatchInfo(null);
-      setIsLoadingFile(null);
+      setPendingUploadSide(null);
+      setIsLoadingFile(false);
     }
-  }, [validationMismatchInfo, primaryAppendIdColumn, secondaryAppendIdColumn, updateStorageEstimate, toast]);
+  }, [pendingUploadSide, primaryAppendIdColumn, secondaryAppendIdColumn, updateStorageEstimate, toast]);
 
   const handleCancelUpload = useCallback(async () => {
     setIsValidationDialogOpen(false);
     setValidationMismatchInfo(null);
+    setPendingUploadSide(null);
     await invoke('cancel_pending_upload').catch(() => {});
   }, []);
 
@@ -594,12 +627,12 @@ export const useExcelMatcher = () => {
     try {
       const [pMeta, sMeta] = await invoke<[DatasetMeta, DatasetMeta]>('swap_datasets');
       setPrimaryDataHeaders(pMeta.headers);
-      setPrimaryFileName(pMeta.fileName);
+      setPrimaryFileName(pMeta.fileName || '');
       setPrimaryFileList(pMeta.fileList);
       setPrimaryRowCount(pMeta.rowCount);
 
       setSecondaryDataHeaders(sMeta.headers);
-      setSecondaryFileName(sMeta.fileName);
+      setSecondaryFileName(sMeta.fileName || '');
       setSecondaryFileList(sMeta.fileList);
       setSecondaryRowCount(sMeta.rowCount);
 
@@ -643,15 +676,15 @@ export const useExcelMatcher = () => {
     try {
       await invoke('reset_all_data');
       setPrimaryDataHeaders([]);
-      setPrimaryFileName(null);
+      setPrimaryFileName('');
       setPrimaryFileList([]);
       setPrimaryRowCount(0);
       setSecondaryDataHeaders([]);
-      setSecondaryFileName(null);
+      setSecondaryFileName('');
       setSecondaryFileList([]);
       setSecondaryRowCount(0);
-      setSearchColumns([]);
-      setSecondarySearchColumns([]);
+      setSearchColumns(new Set());
+      setSecondarySearchColumns(new Set());
       setPrimaryDisplayColumns([]);
       setSecondaryDisplayColumns([]);
       setSearchCriteria({});
@@ -669,11 +702,21 @@ export const useExcelMatcher = () => {
   }, [toast, updateStorageEstimate]);
 
   const handleSearchColumnToggle = (column: string, checked: boolean) => {
-    setSearchColumns((prev) => (checked ? [...prev, column] : prev.filter((c) => c !== column)));
+    setSearchColumns((prev) => {
+      const next = new Set(prev);
+      if (checked) next.add(column);
+      else next.delete(column);
+      return next;
+    });
   };
 
   const handleSecondarySearchColumnToggle = (column: string, checked: boolean) => {
-    setSecondarySearchColumns((prev) => (checked ? [...prev, column] : prev.filter((c) => c !== column)));
+    setSecondarySearchColumns((prev) => {
+      const next = new Set(prev);
+      if (checked) next.add(column);
+      else next.delete(column);
+      return next;
+    });
   };
 
   const handleSearchCriteriaChange = (column: string, value: string, isSecondary: boolean) => {
@@ -742,34 +785,34 @@ export const useExcelMatcher = () => {
     if (!cleanName) return;
 
     if (action === 'save') {
-      const tpl: DisplayTemplate = {
+      const tpl: RustDisplayTemplate = {
         name: cleanName,
         columns: type === 'primary' ? primaryDisplayColumns : secondaryDisplayColumns,
         columnTypes,
         columnColors,
       };
-      const updated = await invoke<DisplayTemplate[]>('save_template', { side: type, template: tpl });
+      const updated = await invoke<RustDisplayTemplate[]>('save_template', { side: type, template: tpl });
       if (type === 'primary') {
-        setPrimaryDisplayTemplates(updated);
+        setPrimaryDisplayTemplates(toTemplateRecord(updated));
         setNewPrimaryTemplateName('');
       } else {
-        setSecondaryDisplayTemplates(updated);
+        setSecondaryDisplayTemplates(toTemplateRecord(updated));
         setNewSecondaryTemplateName('');
       }
       toast({ title: 'Template Disimpan', description: `Template "${cleanName}" disimpan ke SQLite.` });
     } else if (action === 'load') {
-      const list = type === 'primary' ? primaryDisplayTemplates : secondaryDisplayTemplates;
-      const found = list.find((t) => t.name === cleanName);
+      const map = type === 'primary' ? primaryDisplayTemplates : secondaryDisplayTemplates;
+      const found = map[cleanName];
       if (found) {
-        if (type === 'primary') setPrimaryDisplayColumns(found.columns);
-        else setSecondaryDisplayColumns(found.columns);
+        if (type === 'primary') setPrimaryDisplayColumns(found.displayColumns);
+        else setSecondaryDisplayColumns(found.displayColumns);
         if (found.columnTypes) setColumnTypes((prev) => ({ ...prev, ...found.columnTypes }));
         if (found.columnColors) setColumnColors((prev) => ({ ...prev, ...found.columnColors }));
       }
     } else if (action === 'delete') {
-      const updated = await invoke<DisplayTemplate[]>('delete_template', { side: type, name: cleanName });
-      if (type === 'primary') setPrimaryDisplayTemplates(updated);
-      else setSecondaryDisplayTemplates(updated);
+      const updated = await invoke<RustDisplayTemplate[]>('delete_template', { side: type, name: cleanName });
+      if (type === 'primary') setPrimaryDisplayTemplates(toTemplateRecord(updated));
+      else setSecondaryDisplayTemplates(toTemplateRecord(updated));
     }
   };
 
@@ -797,14 +840,15 @@ export const useExcelMatcher = () => {
     async (
       dataToExport: Row[] | null,
       columns: string[],
-      fileName: string,
-      sheetName: string,
-      colTypes: Record<string, ColumnType>
+      colTypes: Record<string, ColumnType>,
+      type: 'primary' | 'secondary'
     ) => {
       if (!dataToExport || dataToExport.length === 0) return;
       try {
+        const defaultName = `rekonmatch-${type}-${new Date().toISOString().slice(0, 10)}.xlsx`;
+        const sheetName = type === 'primary' ? 'Hasil Utama' : 'Hasil Sekunder';
         const targetPath = await saveDialog({
-          defaultPath: fileName.endsWith('.xlsx') ? fileName : `${fileName}.xlsx`,
+          defaultPath: defaultName,
           filters: [{ name: 'Excel Workbook', extensions: ['xlsx'] }],
         });
         if (!targetPath) return;
@@ -862,19 +906,24 @@ export const useExcelMatcher = () => {
   };
 
   const handleColumnToConvertToggle = (column: string, checked: boolean) => {
-    setColumnsToConvert((prev) => (checked ? [...prev, column] : prev.filter((c) => c !== column)));
+    setColumnsToConvert((prev) => {
+      const next = new Set(prev);
+      if (checked) next.add(column);
+      else next.delete(column);
+      return next;
+    });
   };
 
   const handleConvertScientific = async () => {
-    if (columnsToConvert.length === 0) return;
+    if (columnsToConvert.size === 0) return;
     setIsProcessing(true);
     try {
       const res = await invoke<ScientificConvertResult>('convert_scientific_notation', {
         side: fileTypeToConvert,
-        columns: columnsToConvert,
+        columns: Array.from(columnsToConvert),
       });
       setIsConvertDialogOpen(false);
-      setColumnsToConvert([]);
+      setColumnsToConvert(new Set());
       toast({
         title: 'Konversi Notasi Ilmiah Selesai',
         description: `${res.convertedCells} sel pada ${res.updatedRows} baris dikonversi.`,
@@ -922,7 +971,7 @@ export const useExcelMatcher = () => {
         filters: [{ name: 'RekonMatch Backup', extensions: ['rekon', 'json'] }],
       });
       if (!targetPath) return;
-      setBackupProgress({ stage: 'Mengekspor Cadangan SQLite...', percent: 50, detail: targetPath });
+      setBackupProgress({ mode: 'export', stage: 'Mengekspor Cadangan SQLite...', percent: 50, detail: targetPath });
       await invoke('export_backup_file', { filePath: targetPath });
       toast({ title: 'Cadangan Berhasil Diekspor', description: `Disimpan ke ${targetPath}` });
     } catch (err: any) {
@@ -940,7 +989,7 @@ export const useExcelMatcher = () => {
           filters: [{ name: 'RekonMatch Backup', extensions: ['rekon', 'json'] }],
         });
         if (!selected || Array.isArray(selected)) return;
-        setBackupProgress({ stage: 'Memulihkan Cadangan ke SQLite...', percent: 50, detail: selected });
+        setBackupProgress({ mode: 'import', stage: 'Memulihkan Cadangan ke SQLite...', percent: 50, detail: selected });
         const payload = await invoke<InitialStatePayload>('import_backup_file', { filePath: selected });
         applyInitialPayload(payload);
         toast({ title: 'Cadangan Berhasil Dipulihkan', description: 'Seluruh dataset & template telah dimuat.' });
