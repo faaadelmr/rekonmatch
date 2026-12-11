@@ -1,10 +1,15 @@
 use crate::error::AppError;
 use crate::models::{BackupDataset, BackupPayload, DatasetMeta, DatasetSide, DisplayTemplate, Row};
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+
+const CHUNK_SIZE: usize = 5_000;
 
 pub struct Database {
     conn: Mutex<Connection>,
@@ -22,6 +27,7 @@ impl Database {
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA temp_store = MEMORY;
+            PRAGMA auto_vacuum = INCREMENTAL;
 
             CREATE TABLE IF NOT EXISTS datasets (
                 side TEXT PRIMARY KEY,
@@ -29,6 +35,13 @@ impl Database {
                 file_list_json TEXT NOT NULL,
                 headers_json TEXT NOT NULL,
                 row_count INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS dataset_chunks (
+                side TEXT NOT NULL,
+                chunk_idx INTEGER NOT NULL,
+                payload BLOB NOT NULL,
+                PRIMARY KEY (side, chunk_idx)
             );
 
             CREATE TABLE IF NOT EXISTS dataset_rows (
@@ -62,7 +75,16 @@ impl Database {
     }
 
     pub fn db_size_bytes(&self) -> u64 {
-        std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0)
+        let main_len = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        let wal_path = PathBuf::from(format!("{}-wal", self.path.display()));
+        let wal_len = std::fs::metadata(wal_path).map(|m| m.len()).unwrap_or(0);
+        main_len.saturating_add(wal_len)
+    }
+
+    fn checkpoint_and_reclaim(conn: &Connection) {
+        let _ = conn.execute_batch(
+            "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA incremental_vacuum;",
+        );
     }
 
     pub fn save_dataset(
@@ -71,10 +93,14 @@ impl Database {
         meta: &DatasetMeta,
         rows: &[Row],
     ) -> Result<(), AppError> {
-        let mut conn = self.conn.lock().map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
         let tx = conn.transaction()?;
         let side_str = side.as_str();
 
+        tx.execute("DELETE FROM dataset_chunks WHERE side = ?1", params![side_str])?;
         tx.execute("DELETE FROM dataset_rows WHERE side = ?1", params![side_str])?;
         tx.execute("DELETE FROM datasets WHERE side = ?1", params![side_str])?;
 
@@ -92,20 +118,39 @@ impl Database {
 
         {
             let mut stmt = tx.prepare_cached(
-                "INSERT INTO dataset_rows (side, row_idx, row_json) VALUES (?1, ?2, ?3)",
+                "INSERT INTO dataset_chunks (side, chunk_idx, payload) VALUES (?1, ?2, ?3)",
             )?;
-            for (idx, row) in rows.iter().enumerate() {
-                let row_json = serde_json::to_string(row)?;
-                stmt.execute(params![side_str, idx as i64, row_json])?;
+
+            let empty_val = Value::String(String::new());
+            for (chunk_idx, chunk_rows) in rows.chunks(CHUNK_SIZE).enumerate() {
+                let compact_rows: Vec<Vec<&Value>> = chunk_rows
+                    .iter()
+                    .map(|row| {
+                        meta.headers
+                            .iter()
+                            .map(|h| row.get(h).unwrap_or(&empty_val))
+                            .collect()
+                    })
+                    .collect();
+
+                let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+                serde_json::to_writer(&mut encoder, &compact_rows)?;
+                let compressed = encoder.finish()?;
+
+                stmt.execute(params![side_str, chunk_idx as i64, compressed])?;
             }
         }
 
         tx.commit()?;
+        Self::checkpoint_and_reclaim(&conn);
         Ok(())
     }
 
     pub fn load_dataset_meta(&self, side: DatasetSide) -> Result<DatasetMeta, AppError> {
-        let conn = self.conn.lock().map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
         let row = conn
             .query_row(
                 "SELECT file_name, file_list_json, headers_json, row_count FROM datasets WHERE side = ?1",
@@ -132,13 +177,45 @@ impl Database {
     }
 
     pub fn load_dataset_rows(&self, side: DatasetSide) -> Result<Vec<Row>, AppError> {
-        let conn = self.conn.lock().map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
+        let meta = self.load_dataset_meta(side)?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
+
+        // 1. Prefer compressed columnar-array chunks
+        let mut chunk_stmt = conn.prepare(
+            "SELECT payload FROM dataset_chunks WHERE side = ?1 ORDER BY chunk_idx ASC",
+        )?;
+        let chunk_iter = chunk_stmt.query_map(params![side.as_str()], |r| r.get::<_, Vec<u8>>(0))?;
+
+        let mut rows = Vec::with_capacity(meta.row_count);
+        let mut found_chunks = false;
+
+        for item in chunk_iter {
+            found_chunks = true;
+            let compressed = item?;
+            let decoder = GzDecoder::new(compressed.as_slice());
+            let compact_rows: Vec<Vec<Value>> = serde_json::from_reader(decoder)?;
+            for values in compact_rows {
+                let mut row_map = Row::with_capacity(meta.headers.len());
+                for (h, v) in meta.headers.iter().zip(values) {
+                    row_map.insert(h.clone(), v);
+                }
+                rows.push(row_map);
+            }
+        }
+
+        if found_chunks {
+            return Ok(rows);
+        }
+
+        // 2. Fallback to legacy uncompressed dataset_rows for backward compatibility
         let mut stmt = conn.prepare(
             "SELECT row_json FROM dataset_rows WHERE side = ?1 ORDER BY row_idx ASC",
         )?;
         let rows_iter = stmt.query_map(params![side.as_str()], |r| r.get::<_, String>(0))?;
 
-        let mut rows = Vec::new();
         for item in rows_iter {
             let json_str = item?;
             let row: Row = serde_json::from_str(&json_str)?;
@@ -148,39 +225,45 @@ impl Database {
     }
 
     pub fn clear_all_datasets(&self) -> Result<(), AppError> {
-        let mut conn = self.conn.lock().map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
         let tx = conn.transaction()?;
+        tx.execute("DELETE FROM dataset_chunks", [])?;
         tx.execute("DELETE FROM dataset_rows", [])?;
         tx.execute("DELETE FROM datasets", [])?;
         tx.commit()?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;");
         Ok(())
     }
 
     pub fn swap_datasets(&self) -> Result<(), AppError> {
-        let mut conn = self.conn.lock().map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
         let tx = conn.transaction()?;
-        tx.execute(
-            "UPDATE datasets SET side = CASE side WHEN 'primary' THEN '__swap_tmp' WHEN 'secondary' THEN 'primary' ELSE side END",
-            [],
-        )?;
-        tx.execute(
-            "UPDATE datasets SET side = 'secondary' WHERE side = '__swap_tmp'",
-            [],
-        )?;
-        tx.execute(
-            "UPDATE dataset_rows SET side = CASE side WHEN 'primary' THEN '__swap_tmp' WHEN 'secondary' THEN 'primary' ELSE side END",
-            [],
-        )?;
-        tx.execute(
-            "UPDATE dataset_rows SET side = 'secondary' WHERE side = '__swap_tmp'",
-            [],
-        )?;
+        for table in ["datasets", "dataset_chunks", "dataset_rows"] {
+            let sql1 = format!(
+                "UPDATE {table} SET side = CASE side WHEN 'primary' THEN '__swap_tmp' WHEN 'secondary' THEN 'primary' ELSE side END"
+            );
+            let sql2 = format!(
+                "UPDATE {table} SET side = 'secondary' WHERE side = '__swap_tmp'"
+            );
+            tx.execute(&sql1, [])?;
+            tx.execute(&sql2, [])?;
+        }
         tx.commit()?;
+        Self::checkpoint_and_reclaim(&conn);
         Ok(())
     }
 
     pub fn save_template(&self, side: DatasetSide, tpl: &DisplayTemplate) -> Result<(), AppError> {
-        let conn = self.conn.lock().map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
         conn.execute(
             "INSERT INTO templates (side, name, columns_json, column_types_json, column_colors_json)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -200,7 +283,10 @@ impl Database {
     }
 
     pub fn list_templates(&self, side: DatasetSide) -> Result<Vec<DisplayTemplate>, AppError> {
-        let conn = self.conn.lock().map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
         let mut stmt = conn.prepare(
             "SELECT name, columns_json, column_types_json, column_colors_json
              FROM templates WHERE side = ?1 ORDER BY name ASC",
@@ -228,7 +314,10 @@ impl Database {
     }
 
     pub fn delete_template(&self, side: DatasetSide, name: &str) -> Result<(), AppError> {
-        let conn = self.conn.lock().map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
         conn.execute(
             "DELETE FROM templates WHERE side = ?1 AND name = ?2",
             params![side.as_str(), name],
@@ -237,7 +326,10 @@ impl Database {
     }
 
     pub fn save_settings(&self, settings: &HashMap<String, Value>) -> Result<(), AppError> {
-        let mut conn = self.conn.lock().map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
         let tx = conn.transaction()?;
         for (k, v) in settings {
             tx.execute(
@@ -251,7 +343,10 @@ impl Database {
     }
 
     pub fn load_settings(&self) -> Result<HashMap<String, Value>, AppError> {
-        let conn = self.conn.lock().map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
         let mut stmt = conn.prepare("SELECT key, value_json FROM app_settings")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         let mut map = HashMap::new();
@@ -263,7 +358,10 @@ impl Database {
     }
 
     pub fn clear_settings(&self) -> Result<(), AppError> {
-        let conn = self.conn.lock().map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Validation("Database lock poisoned".into()))?;
         conn.execute("DELETE FROM app_settings", [])?;
         Ok(())
     }
@@ -336,7 +434,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn test_sqlite_dataset_and_templates_roundtrip() {
+    fn test_sqlite_compressed_chunks_and_swap_roundtrip() {
         let tmp_dir = std::env::temp_dir().join(format!("rekonmatch_test_{}", std::process::id()));
         let db_path = tmp_dir.join("test.db");
         let db = Database::open(db_path).expect("open db");
@@ -364,6 +462,12 @@ mod tests {
         let loaded_rows = db.load_dataset_rows(DatasetSide::Primary).expect("load rows");
         assert_eq!(loaded_rows.len(), 2);
         assert_eq!(loaded_rows[0].get("ID"), Some(&json!("A001")));
+        assert_eq!(loaded_rows[1].get("Amount"), Some(&json!(25000)));
+
+        db.swap_datasets().expect("swap");
+        let swapped_sec = db.load_dataset_rows(DatasetSide::Secondary).expect("load sec");
+        assert_eq!(swapped_sec.len(), 2);
+        assert_eq!(swapped_sec[0].get("ID"), Some(&json!("A001")));
 
         let tpl = DisplayTemplate {
             name: "Default".into(),
@@ -375,6 +479,9 @@ mod tests {
         let tpls = db.list_templates(DatasetSide::Primary).expect("list tpls");
         assert_eq!(tpls.len(), 1);
         assert_eq!(tpls[0].name, "Default");
+
+        db.clear_all_datasets().expect("clear");
+        assert_eq!(db.load_dataset_rows(DatasetSide::Secondary).unwrap().len(), 0);
 
         let _ = std::fs::remove_dir_all(tmp_dir);
     }
