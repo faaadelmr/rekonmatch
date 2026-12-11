@@ -167,7 +167,7 @@ export default function App() {
             </div>
             <div className="flex items-center justify-center gap-1.5 text-xs text-muted-foreground pt-1">
               <HardDrive className="w-3.5 h-3.5 text-primary" />
-              <span>Memulihkan data tersimpan dari SQLite lokal...</span>
+              <span>Memulihkan data tersimpan dari penyimpanan lokal...</span>
             </div>
           </CardContent>
         </Card>
@@ -209,6 +209,7 @@ export default function App() {
               ref={primaryFileInputRef}
               onChange={(e) => handleFileChange(e, 'primary')}
               className="hidden"
+              multiple
               accept=".xlsx, .xls, .xlsb, .ods, .csv"
             />
             {isLoadingFile === 'primary' && uploadProgress ? (
@@ -224,7 +225,7 @@ export default function App() {
                 <div className="flex justify-between items-center text-xs text-muted-foreground">
                   <span className="truncate pr-2">{uploadProgress.detail}</span>
                   <span className="text-[10px] uppercase tracking-wider font-semibold text-muted-foreground/80 shrink-0">
-                    Native Rust
+                    Proses Lokal
                   </span>
                 </div>
               </div>
@@ -270,7 +271,7 @@ export default function App() {
           </CardContent>
           <CardFooter>
             <p className="text-xs text-muted-foreground w-full">
-              Mendukung .xlsx, .xls, .xlsb, .csv, serta cadangan .rekon. Semua proses berjalan lokal di engine Rust + SQLite.
+              Mendukung .xlsx, .xls, .xlsb, .csv, serta pemulihan cadangan .rekon. Semua proses berjalan secara lokal di perangkat Anda.
             </p>
           </CardFooter>
         </Card>
@@ -477,7 +478,7 @@ export default function App() {
               <AlertDialogTitle>Hapus Semua Data & Mulai Ulang?</AlertDialogTitle>
             </div>
             <AlertDialogDescription className="text-sm">
-              Tindakan ini akan menghapus <strong>seluruh data Excel utama, data sekunder, riwayat pencarian, dan penataan kolom</strong> dari SQLite lokal Anda. Tindakan ini tidak dapat dibatalkan.
+              Tindakan ini akan menghapus <strong>seluruh data Excel utama, data sekunder, riwayat pencarian, dan penataan kolom</strong> dari penyimpanan lokal Anda. Tindakan ini tidak dapat dibatalkan.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter className="mt-4">

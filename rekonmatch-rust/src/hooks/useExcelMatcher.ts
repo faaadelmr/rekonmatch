@@ -212,7 +212,7 @@ export const useExcelMatcher = () => {
   const [swapProgress, setSwapProgress] = useState<SwapProgress | null>(null);
 
   const [isRestoringStorage, setIsRestoringStorage] = useState<boolean>(true);
-  const [restoreStatus, setRestoreStatus] = useState<string>('Membuka database SQLite lokal...');
+  const [restoreStatus, setRestoreStatus] = useState<string>('Memuat penyimpanan lokal...');
 
   const primaryFileInputRef = useRef<HTMLInputElement>(null);
   const secondaryFileInputRef = useRef<HTMLInputElement>(null);
@@ -326,7 +326,7 @@ export const useExcelMatcher = () => {
     let active = true;
     (async () => {
       try {
-        setRestoreStatus('Memulihkan dataset & template dari SQLite lokal...');
+        setRestoreStatus('Memulihkan data & template tersimpan...');
         const payload = await invoke<InitialStatePayload>('load_initial_state');
         if (active) {
           applyInitialPayload(payload);
@@ -497,7 +497,7 @@ export const useExcelMatcher = () => {
       } else {
         toast({
           title: `Berhasil Memuat ${side === 'primary' ? 'Data Utama' : 'Data Sekunder'}`,
-          description: `${res.meta.rowCount.toLocaleString()} baris & ${res.meta.headers.length} kolom disimpan ke SQLite.`,
+          description: `${res.meta.rowCount.toLocaleString()} baris & ${res.meta.headers.length} kolom berhasil dimuat.`,
         });
       }
     },
@@ -508,32 +508,77 @@ export const useExcelMatcher = () => {
     async (fileType: 'primary' | 'secondary', action: 'replace' | 'append' = 'replace') => {
       try {
         const selected = await openDialog({
-          multiple: false,
+          multiple: true,
           filters: [{ name: 'Spreadsheet', extensions: ['xlsx', 'xls', 'xlsb', 'ods', 'csv'] }],
         });
-        if (!selected || Array.isArray(selected)) return;
+        if (!selected) return;
 
-        const append = action === 'append';
+        const filePaths = Array.isArray(selected) ? selected : [selected];
+        if (filePaths.length === 0) return;
+
         const appendIdCol = fileType === 'primary' ? primaryAppendIdColumn : secondaryAppendIdColumn;
-        const fileName = selected.split(/[/\\]/).pop() || selected;
-
         setIsLoadingFile(fileType);
-        setUploadProgress({
-          fileType,
-          stage: 'Membaca & Mengindeks di Rust...',
-          percent: 55,
-          detail: fileName,
-        });
 
-        const res = await invoke<ImportResult>('import_file_from_path', {
-          side: fileType,
-          filePath: selected,
-          append,
-          appendIdCol: appendIdCol || null,
-        });
+        let totalAdded = 0;
+        let totalUpdated = 0;
+        let totalDuplicates = 0;
+        let lastResult: ImportResult | null = null;
+        let lastAppend = false;
 
-        setUploadProgress({ fileType, stage: 'Selesai', percent: 100, detail: fileName });
-        applyImportResult(fileType, res, append);
+        for (let i = 0; i < filePaths.length; i++) {
+          const filePath = filePaths[i];
+          const fileName = filePath.split(/[/\\]/).pop() || filePath;
+          const append = action === 'append' || i > 0;
+          const pct = Math.max(10, Math.round(((i + 0.5) / filePaths.length) * 100));
+
+          setUploadProgress({
+            fileType,
+            stage:
+              filePaths.length > 1
+                ? `Memproses berkas ${i + 1} dari ${filePaths.length}...`
+                : 'Membaca & memproses data...',
+            percent: pct,
+            detail: fileName,
+          });
+
+          const res = await invoke<ImportResult>('import_file_from_path', {
+            side: fileType,
+            filePath,
+            append,
+            appendIdCol: appendIdCol || null,
+          });
+
+          if (res.headersMismatch) {
+            applyImportResult(fileType, res, append);
+            return;
+          }
+
+          lastResult = res;
+          lastAppend = append;
+          if (res.appendSummary) {
+            totalAdded += res.appendSummary.added;
+            totalUpdated += res.appendSummary.updated;
+            totalDuplicates += res.appendSummary.duplicates;
+          }
+        }
+
+        if (lastResult) {
+          setUploadProgress({ fileType, stage: 'Selesai', percent: 100, detail: `${filePaths.length} berkas diproses` });
+          if (filePaths.length > 1 && lastResult.appendSummary) {
+            const combinedRes: ImportResult = {
+              ...lastResult,
+              appendSummary: {
+                added: totalAdded,
+                updated: totalUpdated,
+                duplicates: totalDuplicates,
+                totalRows: lastResult.meta.rowCount,
+              },
+            };
+            applyImportResult(fileType, combinedRes, lastAppend);
+          } else {
+            applyImportResult(fileType, lastResult, lastAppend);
+          }
+        }
       } catch (err: any) {
         toast({ title: 'Gagal membaca file', description: String(err), variant: 'destructive' });
       } finally {
@@ -546,29 +591,76 @@ export const useExcelMatcher = () => {
 
   const handleFileChange = useCallback(
     async (event: React.ChangeEvent<HTMLInputElement>, fileType: 'primary' | 'secondary') => {
-      const file = event.target.files?.[0];
+      const files = Array.from(event.target.files || []);
       event.target.value = '';
-      if (!file) return;
+      if (files.length === 0) return;
 
-      const isAppend =
+      const hasExisting =
         (fileType === 'primary' && primaryDataHeaders.length > 0) ||
         (fileType === 'secondary' && secondaryDataHeaders.length > 0);
       const appendIdCol = fileType === 'primary' ? primaryAppendIdColumn : secondaryAppendIdColumn;
 
       setIsLoadingFile(fileType);
-      setUploadProgress({ fileType, stage: 'Mengirim ke Engine Rust...', percent: 45, detail: file.name });
 
       try {
-        const buffer = await file.arrayBuffer();
-        const bytes = Array.from(new Uint8Array(buffer));
-        const res = await invoke<ImportResult>('import_file_from_bytes', {
-          side: fileType,
-          fileName: file.name,
-          bytes,
-          append: isAppend,
-          appendIdCol: appendIdCol || null,
-        });
-        applyImportResult(fileType, res, isAppend);
+        let totalAdded = 0;
+        let totalUpdated = 0;
+        let totalDuplicates = 0;
+        let lastResult: ImportResult | null = null;
+        let lastAppend = false;
+
+        for (let i = 0; i < files.length; i++) {
+          const file = files[i];
+          const isAppend = hasExisting || i > 0;
+          const pct = Math.max(10, Math.round(((i + 0.5) / files.length) * 100));
+
+          setUploadProgress({
+            fileType,
+            stage: files.length > 1 ? `Memproses berkas ${i + 1} dari ${files.length}...` : 'Memproses data...',
+            percent: pct,
+            detail: file.name,
+          });
+
+          const buffer = await file.arrayBuffer();
+          const bytes = Array.from(new Uint8Array(buffer));
+          const res = await invoke<ImportResult>('import_file_from_bytes', {
+            side: fileType,
+            fileName: file.name,
+            bytes,
+            append: isAppend,
+            appendIdCol: appendIdCol || null,
+          });
+
+          if (res.headersMismatch) {
+            applyImportResult(fileType, res, isAppend);
+            return;
+          }
+
+          lastResult = res;
+          lastAppend = isAppend;
+          if (res.appendSummary) {
+            totalAdded += res.appendSummary.added;
+            totalUpdated += res.appendSummary.updated;
+            totalDuplicates += res.appendSummary.duplicates;
+          }
+        }
+
+        if (lastResult) {
+          if (files.length > 1 && lastResult.appendSummary) {
+            const combinedRes: ImportResult = {
+              ...lastResult,
+              appendSummary: {
+                added: totalAdded,
+                updated: totalUpdated,
+                duplicates: totalDuplicates,
+                totalRows: lastResult.meta.rowCount,
+              },
+            };
+            applyImportResult(fileType, combinedRes, lastAppend);
+          } else {
+            applyImportResult(fileType, lastResult, lastAppend);
+          }
+        }
       } catch (err: any) {
         toast({ title: 'Gagal memproses file', description: String(err), variant: 'destructive' });
       } finally {
@@ -623,7 +715,7 @@ export const useExcelMatcher = () => {
   }, []);
 
   const handleSwapFiles = useCallback(async () => {
-    setSwapProgress({ stage: 'Menukar Data Utama & Sekunder...', percent: 50, detail: 'Memperbarui SQLite & indeks' });
+    setSwapProgress({ stage: 'Menukar Data Utama & Sekunder...', percent: 50, detail: 'Memperbarui data & indeks...' });
     try {
       const [pMeta, sMeta] = await invoke<[DatasetMeta, DatasetMeta]>('swap_datasets');
       setPrimaryDataHeaders(pMeta.headers);
@@ -799,7 +891,7 @@ export const useExcelMatcher = () => {
         setSecondaryDisplayTemplates(toTemplateRecord(updated));
         setNewSecondaryTemplateName('');
       }
-      toast({ title: 'Template Disimpan', description: `Template "${cleanName}" disimpan ke SQLite.` });
+      toast({ title: 'Template Disimpan', description: `Template "${cleanName}" berhasil disimpan.` });
     } else if (action === 'load') {
       const map = type === 'primary' ? primaryDisplayTemplates : secondaryDisplayTemplates;
       const found = map[cleanName];
@@ -971,7 +1063,7 @@ export const useExcelMatcher = () => {
         filters: [{ name: 'RekonMatch Backup', extensions: ['rekon', 'json'] }],
       });
       if (!targetPath) return;
-      setBackupProgress({ mode: 'export', stage: 'Mengekspor Cadangan SQLite...', percent: 50, detail: targetPath });
+      setBackupProgress({ mode: 'export', stage: 'Mengekspor berkas cadangan...', percent: 50, detail: targetPath });
       await invoke('export_backup_file', { filePath: targetPath });
       toast({ title: 'Cadangan Berhasil Diekspor', description: `Disimpan ke ${targetPath}` });
     } catch (err: any) {
@@ -989,7 +1081,7 @@ export const useExcelMatcher = () => {
           filters: [{ name: 'RekonMatch Backup', extensions: ['rekon', 'json'] }],
         });
         if (!selected || Array.isArray(selected)) return;
-        setBackupProgress({ mode: 'import', stage: 'Memulihkan Cadangan ke SQLite...', percent: 50, detail: selected });
+        setBackupProgress({ mode: 'import', stage: 'Memulihkan data dari berkas cadangan...', percent: 50, detail: selected });
         const payload = await invoke<InitialStatePayload>('import_backup_file', { filePath: selected });
         applyInitialPayload(payload);
         toast({ title: 'Cadangan Berhasil Dipulihkan', description: 'Seluruh dataset & template telah dimuat.' });
