@@ -60,16 +60,28 @@ pub fn load_initial_state(
     })
 }
 
-fn process_imported_rows(
-    db: &Database,
-    state: &MatcherState,
-    side: DatasetSide,
+struct ImportRequest {
     file_name: String,
     headers: Vec<String>,
     rows: Vec<Row>,
     append: bool,
     append_id_col: Option<String>,
+}
+
+fn process_imported_rows(
+    db: &Database,
+    state: &MatcherState,
+    side: DatasetSide,
+    req: ImportRequest,
 ) -> Result<ImportResult, AppError> {
+    let ImportRequest {
+        file_name,
+        headers,
+        rows,
+        append,
+        append_id_col,
+    } = req;
+
     if headers.is_empty() || rows.is_empty() {
         return Err(AppError::Validation(
             "File kosong atau tidak memiliki baris data yang valid.".into(),
@@ -162,7 +174,18 @@ pub fn import_file_from_path(
         .unwrap_or("unknown")
         .to_string();
     let (headers, rows) = parse_spreadsheet_file(&path)?;
-    process_imported_rows(&db, &state, side, file_name, headers, rows, append, append_id_col)
+    process_imported_rows(
+        &db,
+        &state,
+        side,
+        ImportRequest {
+            file_name,
+            headers,
+            rows,
+            append,
+            append_id_col,
+        },
+    )
 }
 
 #[tauri::command]
@@ -176,7 +199,18 @@ pub fn import_file_from_bytes(
     append_id_col: Option<String>,
 ) -> Result<ImportResult, AppError> {
     let (headers, rows) = parse_spreadsheet_bytes(&file_name, &bytes)?;
-    process_imported_rows(&db, &state, side, file_name, headers, rows, append, append_id_col)
+    process_imported_rows(
+        &db,
+        &state,
+        side,
+        ImportRequest {
+            file_name,
+            headers,
+            rows,
+            append,
+            append_id_col,
+        },
+    )
 }
 
 #[tauri::command]
